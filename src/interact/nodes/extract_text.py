@@ -11,6 +11,9 @@ def _normalize_line_endings(text: str) -> str:
 
 def run(document: dict[str, Any]) -> dict[str, Any]:
     """Return normalized page text and the one-based empty page numbers."""
+    if document.get("kind") == "image_group":
+        return {"text": "", "empty_pages": [], "has_text": False}
+
     try:
         import pypdfium2 as pdfium
     except ImportError as error:

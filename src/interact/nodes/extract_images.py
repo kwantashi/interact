@@ -8,6 +8,9 @@ from ..pdf_images import image_pixel_size, page_images
 
 def run(document: dict[str, Any]) -> list[dict[str, Any]]:
     """Return ordered image references without decoding image pixels."""
+    if document.get("kind") == "image_group":
+        return list(document["images"])
+
     try:
         import pypdfium2 as pdfium
     except ImportError as error:

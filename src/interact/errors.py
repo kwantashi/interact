@@ -21,3 +21,7 @@ class ExportProblem(Exception):
 
 class NoTextLayer(Exception):
     """The PDF contains no extractable text on any page."""
+
+
+class NodeExecutionProblem(Exception):
+    """A node could not execute because its runtime inputs were invalid."""

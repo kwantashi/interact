@@ -1,0 +1,76 @@
+{
+  "format_version": 1,
+  "nodes": [
+    {
+      "id": "source",
+      "type": "pdf_source",
+      "type_version": 1,
+      "name": "Image source",
+      "params": {
+        "path": "images.pdf",
+        "sha256": null
+      }
+    },
+    {
+      "id": "scan",
+      "type": "extract_images",
+      "type_version": 1,
+      "name": "Extract images",
+      "params": {}
+    },
+    {
+      "id": "pick",
+      "type": "pick",
+      "type_version": 1,
+      "name": "Pick images",
+      "params": {
+        "items": [4, 2]
+      }
+    },
+    {
+      "id": "group",
+      "type": "group",
+      "type_version": 1,
+      "name": "Group images",
+      "params": {
+        "order": [2, 1]
+      }
+    },
+    {
+      "id": "group_images",
+      "type": "extract_images",
+      "type_version": 1,
+      "name": "Read image group",
+      "params": {}
+    },
+    {
+      "id": "gallery",
+      "type": "gallery",
+      "type_version": 1,
+      "name": "Gallery",
+      "params": {}
+    }
+  ],
+  "links": [
+    {
+      "from": {"node": "source", "port": "document"},
+      "to": {"node": "scan", "port": "document"}
+    },
+    {
+      "from": {"node": "scan", "port": "images"},
+      "to": {"node": "pick", "port": "images"}
+    },
+    {
+      "from": {"node": "pick", "port": "images"},
+      "to": {"node": "group", "port": "images"}
+    },
+    {
+      "from": {"node": "group", "port": "document"},
+      "to": {"node": "group_images", "port": "document"}
+    },
+    {
+      "from": {"node": "group_images", "port": "images"},
+      "to": {"node": "gallery", "port": "images"}
+    }
+  ]
+}

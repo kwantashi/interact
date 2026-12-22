@@ -43,4 +43,25 @@ DEFAULT_REGISTRY: dict[str, NodeType] = {
         version=1,
         inputs=(PortSpec("images", "Image", "list"),),
     ),
+    "pick": NodeType(
+        type_id="pick",
+        version=1,
+        inputs=(PortSpec("images", "Image", "list"),),
+        outputs=(PortSpec("images", "Image", "list"),),
+        params={"items": ParamSpec((list,), required=True)},
+    ),
+    "group": NodeType(
+        type_id="group",
+        version=1,
+        inputs=(PortSpec("images", "Image", "list"),),
+        outputs=(PortSpec("document", "Document"),),
+        params={"order": ParamSpec((list,))},
+    ),
+    "merge": NodeType(
+        type_id="merge",
+        version=1,
+        inputs=(PortSpec("texts", "Text", accepts="many"),),
+        outputs=(PortSpec("text", "Text"),),
+        params={"separator": ParamSpec((str,))},
+    ),
 }

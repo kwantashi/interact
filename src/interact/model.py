@@ -9,6 +9,7 @@ class PortSpec:
     name: str
     data_type: str
     cardinality: str = "single"
+    accepts: str = "one"
 
 
 @dataclass(frozen=True)

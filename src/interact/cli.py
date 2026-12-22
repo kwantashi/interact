@@ -76,6 +76,8 @@ def _node_failure_exit_code(failures: list[dict[str, str]]) -> int:
             return 5
         if failure["kind"] == "NoTextLayer":
             return 4
+        if failure["kind"] == "NodeExecutionProblem":
+            return 7
     return 0
 
 

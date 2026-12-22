@@ -1,0 +1,69 @@
+{
+  "format_version": 1,
+  "nodes": [
+    {
+      "id": "source_first",
+      "type": "pdf_source",
+      "type_version": 1,
+      "name": "First source",
+      "params": {"path": "sample.pdf", "sha256": null}
+    },
+    {
+      "id": "text_first",
+      "type": "extract_text",
+      "type_version": 1,
+      "name": "First text",
+      "params": {}
+    },
+    {
+      "id": "source_second",
+      "type": "pdf_source",
+      "type_version": 1,
+      "name": "Second source",
+      "params": {"path": "sample.pdf", "sha256": null}
+    },
+    {
+      "id": "text_second",
+      "type": "extract_text",
+      "type_version": 1,
+      "name": "Second text",
+      "params": {}
+    },
+    {
+      "id": "merge",
+      "type": "merge",
+      "type_version": 1,
+      "name": "Merge text",
+      "params": {}
+    },
+    {
+      "id": "viewer",
+      "type": "viewer",
+      "type_version": 1,
+      "name": "Viewer",
+      "params": {}
+    }
+  ],
+  "links": [
+    {
+      "from": {"node": "source_first", "port": "document"},
+      "to": {"node": "text_first", "port": "document"}
+    },
+    {
+      "from": {"node": "source_second", "port": "document"},
+      "to": {"node": "text_second", "port": "document"}
+    },
+    {
+      "from": {"node": "text_second", "port": "text"},
+      "to": {"node": "merge", "port": "texts"}
+    },
+    {
+      "from": {"node": "text_first", "port": "text"},
+      "to": {"node": "merge", "port": "texts"}
+    },
+    {
+      "from": {"node": "merge", "port": "text"},
+      "to": {"node": "viewer", "port": "content"}
+    }
+  ]
+}

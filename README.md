@@ -59,3 +59,14 @@ Imports retain a managed copy and cache metadata-only PDF manifests under the
 library home. `status` compares origins with their import-time baseline without
 changing that baseline. `new` creates a `library_source` recipe and refuses to
 overwrite an existing recipe.
+
+## Pick, group, and merge
+
+`pick` selects 1-based image indexes in the order listed by its `items`
+parameter. `group` optionally reorders its input image references and exposes
+them as a document for further image extraction or export. `merge` joins all
+linked text inputs in recipe link order, using a blank line by default or its
+optional `separator` parameter.
+
+Example recipes are `examples\pick_group.interact` and
+`examples\merge.interact`; the image example uses `examples\images.pdf`.

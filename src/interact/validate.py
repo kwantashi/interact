@@ -19,6 +19,22 @@ def _is_instance(value: Any, accepted_types: tuple[type, ...]) -> bool:
     return isinstance(value, accepted_types)
 
 
+def _validate_special_param(node_type: str, name: str, value: Any) -> str | None:
+    if node_type == "pick" and name == "items":
+        if not value:
+            return "must be a non-empty list of unique 1-based integers"
+        if any(type(item) is not int or item < 1 for item in value):
+            return "must contain only positive 1-based integers"
+        if len(set(value)) != len(value):
+            return "must contain unique 1-based integers"
+    elif node_type == "group" and name == "order":
+        if any(type(item) is not int or item < 1 for item in value):
+            return "must contain only positive integers"
+        if len(set(value)) != len(value):
+            return "must contain unique integers"
+    return None
+
+
 def _check_cycle(adjacency: dict[str, set[str]]) -> list[str] | None:
     reverse: dict[str, set[str]] = {node_id: set() for node_id in adjacency}
     for source, targets in adjacency.items():
@@ -135,6 +151,16 @@ def validate_graph(
                 errors.append(
                     f"node '{node.id}': param '{param_name}' must be {expected}"
                 )
+            else:
+                special_error = _validate_special_param(
+                    node.type,
+                    param_name,
+                    node.params[param_name],
+                )
+                if special_error is not None:
+                    errors.append(
+                        f"node '{node.id}': param '{param_name}' {special_error}"
+                    )
         for param_name in node.params:
             if param_name not in node_type.params:
                 errors.append(f"node '{node.id}': unknown param '{param_name}'")
@@ -221,8 +247,15 @@ def validate_graph(
         for port in node_type.inputs:
             count = incoming[(node_id, port.name)]
             if count == 0:
-                errors.append(f"node '{node_id}': input port '{port.name}' is not connected")
-            elif count > 1:
+                if port.accepts == "many":
+                    errors.append(
+                        f"node '{node_id}': input port '{port.name}' requires at least one link"
+                    )
+                else:
+                    errors.append(
+                        f"node '{node_id}': input port '{port.name}' is not connected"
+                    )
+            elif count > 1 and port.accepts == "one":
                 errors.append(
                     f"node '{node_id}': input port '{port.name}' has multiple links"
                 )
