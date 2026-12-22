@@ -27,9 +27,20 @@ DEFAULT_REGISTRY: dict[str, NodeType] = {
         inputs=(PortSpec("document", "Document"),),
         outputs=(PortSpec("text", "Text"),),
     ),
+    "extract_images": NodeType(
+        type_id="extract_images",
+        version=1,
+        inputs=(PortSpec("document", "Document"),),
+        outputs=(PortSpec("images", "Image", "list"),),
+    ),
     "viewer": NodeType(
         type_id="viewer",
         version=1,
         inputs=(PortSpec("content", "Text"),),
+    ),
+    "gallery": NodeType(
+        type_id="gallery",
+        version=1,
+        inputs=(PortSpec("images", "Image", "list"),),
     ),
 }

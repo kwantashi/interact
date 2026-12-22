@@ -15,5 +15,9 @@ class LibraryProblem(Exception):
     """The managed library, index, or manifest cache could not be used."""
 
 
+class ExportProblem(Exception):
+    """Requested output files could not be written safely."""
+
+
 class NoTextLayer(Exception):
     """The PDF contains no extractable text on any page."""

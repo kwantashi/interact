@@ -8,6 +8,7 @@ from typing import Any
 class PortSpec:
     name: str
     data_type: str
+    cardinality: str = "single"
 
 
 @dataclass(frozen=True)

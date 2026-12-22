@@ -24,7 +24,19 @@ python -m interact run examples\valid.interact --timing
 
 `validate` checks the recipe without importing PDFium. `pin` stores each source
 file's current SHA-256 in the recipe. `run` resolves relative source paths from
-the recipe's folder and prints extracted text from viewer nodes.
+the recipe's folder and prints extracted text from viewer nodes. It reports
+gallery image references in page and PDF object order without decoding them.
+Image and text branches are independent: a text extraction failure does not
+prevent a connected gallery branch from running.
+
+Use `export` to write viewer text and gallery images without overwriting files:
+
+```powershell
+python -m interact export examples\valid.interact --out output
+```
+
+Exports use deterministic `viewer-NNN.txt` and `image-NNNN.png` filenames.
+Images are decoded only during export; alpha masks are preserved.
 
 ## Managed library
 
@@ -38,6 +50,7 @@ python -m interact list
 python -m interact info <entry-id>
 python -m interact status
 python -m interact new <entry-id> path\to\recipe.interact
+python -m interact new <entry-id> path\to\images.interact --images
 python -m interact run path\to\recipe.interact
 python -m interact remove <entry-id>
 ```

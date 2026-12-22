@@ -448,6 +448,7 @@ def create_recipe(
     entry_id: str,
     recipe_path: str | Path,
     home: str | Path | None = None,
+    images: bool = False,
 ) -> Path:
     """Create a library_source → extract_text → viewer recipe without overwriting."""
     root = resolve_home(home)
@@ -496,6 +497,37 @@ def create_recipe(
             },
         ],
     }
+    if images:
+        data["nodes"].extend(
+            [
+                {
+                    "id": "extract_images",
+                    "type": "extract_images",
+                    "type_version": 1,
+                    "name": "Extract images",
+                    "params": {},
+                },
+                {
+                    "id": "gallery",
+                    "type": "gallery",
+                    "type_version": 1,
+                    "name": "Gallery",
+                    "params": {},
+                },
+            ]
+        )
+        data["links"].extend(
+            [
+                {
+                    "from": {"node": "source", "port": "document"},
+                    "to": {"node": "extract_images", "port": "document"},
+                },
+                {
+                    "from": {"node": "extract_images", "port": "images"},
+                    "to": {"node": "gallery", "port": "images"},
+                },
+            ]
+        )
     created = False
     try:
         with recipe.open("x", encoding="utf-8", newline="\n") as file:

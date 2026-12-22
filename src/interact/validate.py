@@ -4,13 +4,13 @@ from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
-from .model import Graph, Node, NodeType
+from .model import Graph, Node, NodeType, PortSpec
 from .registry import DEFAULT_REGISTRY
 
 
-def _known_ports(node_type: NodeType, direction: str) -> dict[str, str]:
+def _known_ports(node_type: NodeType, direction: str) -> dict[str, PortSpec]:
     ports = node_type.inputs if direction == "input" else node_type.outputs
-    return {port.name: port.data_type for port in ports}
+    return {port.name: port for port in ports}
 
 
 def _is_instance(value: Any, accepted_types: tuple[type, ...]) -> bool:
@@ -169,8 +169,8 @@ def validate_graph(
         if target_node is None and isinstance(link.target.node, str):
             errors.append(f"{prefix}: to node '{link.target.node}' does not exist")
 
-        source_data_type = None
-        target_data_type = None
+        source_port = None
+        target_port = None
         if source_type is not None:
             output_ports = _known_ports(source_type, "output")
             if isinstance(link.source.port, str):
@@ -180,7 +180,7 @@ def validate_graph(
                         "is not an output port"
                     )
                 else:
-                    source_data_type = output_ports[link.source.port]
+                    source_port = output_ports[link.source.port]
         if target_type is not None:
             input_ports = _known_ports(target_type, "input")
             if isinstance(link.target.port, str):
@@ -190,22 +190,29 @@ def validate_graph(
                         "is not an input port"
                     )
                 else:
-                    target_data_type = input_ports[link.target.port]
+                    target_port = input_ports[link.target.port]
                     incoming[(link.target.node, link.target.port)] += 1
+        if source_port is not None and target_port is not None:
+            if source_port.data_type != target_port.data_type:
+                errors.append(
+                    f"{prefix}: socket type mismatch from "
+                    f"'{link.source.node}.{link.source.port}' ({source_port.data_type}) "
+                    f"to '{link.target.node}.{link.target.port}' ({target_port.data_type})"
+                )
+            if source_port.cardinality != target_port.cardinality:
+                errors.append(
+                    f"{prefix}: cardinality mismatch: {source_port.cardinality} output "
+                    f"'{link.source.node}.{link.source.port}' cannot connect to "
+                    f"{target_port.cardinality} input "
+                    f"'{link.target.node}.{link.target.port}'"
+                )
         if (
-            source_data_type is not None
-            and target_data_type is not None
-            and source_data_type != target_data_type
+            source_port is not None
+            and target_port is not None
+            and source_port.data_type == target_port.data_type
+            and source_port.cardinality == target_port.cardinality
         ):
-            errors.append(
-                f"{prefix}: socket type mismatch from "
-                f"'{link.source.node}.{link.source.port}' ({source_data_type}) "
-                f"to '{link.target.node}.{link.target.port}' ({target_data_type})"
-            )
-
-        if source_node is not None and target_node is not None:
-            if source_data_type is not None and target_data_type is not None:
-                adjacency[link.source.node].add(link.target.node)
+            adjacency[link.source.node].add(link.target.node)
 
     for node_id, node in nodes_by_id.items():
         node_type = node_types.get(node_id)

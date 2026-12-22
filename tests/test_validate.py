@@ -129,6 +129,62 @@ def test_socket_types_must_match():
     assert any("socket type mismatch" in error for error in errors)
 
 
+def test_list_port_cardinality_must_match_even_when_data_type_matches():
+    registry = dict(DEFAULT_REGISTRY)
+    registry["list_source"] = NodeType(
+        type_id="list_source",
+        version=1,
+        outputs=(PortSpec("items", "Image", "list"),),
+    )
+    registry["single_sink"] = NodeType(
+        type_id="single_sink",
+        version=1,
+        inputs=(PortSpec("item", "Image"),),
+    )
+    graph = Graph(
+        format_version=1,
+        nodes=[
+            Node(id="source", type="list_source", type_version=1, name="Source"),
+            Node(id="sink", type="single_sink", type_version=1, name="Sink"),
+        ],
+        links=[
+            Link(Endpoint("source", "items"), Endpoint("sink", "item")),
+        ],
+    )
+
+    errors = validate_graph(graph, registry)
+
+    assert any("list output" in error and "single input" in error for error in errors)
+
+
+def test_single_port_cannot_connect_to_list_input():
+    registry = dict(DEFAULT_REGISTRY)
+    registry["single_source"] = NodeType(
+        type_id="single_source",
+        version=1,
+        outputs=(PortSpec("item", "Image"),),
+    )
+    registry["list_sink"] = NodeType(
+        type_id="list_sink",
+        version=1,
+        inputs=(PortSpec("items", "Image", "list"),),
+    )
+    graph = Graph(
+        format_version=1,
+        nodes=[
+            Node(id="source", type="single_source", type_version=1, name="Source"),
+            Node(id="sink", type="list_sink", type_version=1, name="Sink"),
+        ],
+        links=[
+            Link(Endpoint("source", "item"), Endpoint("sink", "items")),
+        ],
+    )
+
+    errors = validate_graph(graph, registry)
+
+    assert any("single output" in error and "list input" in error for error in errors)
+
+
 def test_input_accepts_only_one_link_and_output_can_fan_out():
     data = valid_data()
     data["nodes"].append(

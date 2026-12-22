@@ -10,6 +10,7 @@ from typing import Any
 
 from .errors import LibraryProblem, SourceProblem
 from .hashing import sha256_bytes
+from .pdf_images import image_bounds, image_pixel_size, page_images
 
 MANIFEST_VERSION = 1
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -24,36 +25,6 @@ def manifest_path(home: str | Path, content_sha256: str) -> Path:
         / "manifests"
         / f"v{MANIFEST_VERSION}-{content_sha256}.json"
     )
-
-
-def _page_bounds(image: Any) -> tuple[float, float, float, float]:
-    left, bottom, right, top = image.get_bounds()
-    points = [
-        (left, bottom),
-        (left, top),
-        (right, bottom),
-        (right, top),
-    ]
-    container = image.container
-    while container is not None:
-        matrix = container.get_matrix()
-        points = [
-            (
-                matrix.a * x + matrix.c * y + matrix.e,
-                matrix.b * x + matrix.d * y + matrix.f,
-            )
-            for x, y in points
-        ]
-        container = container.container
-    bounds = (
-        min(x for x, _ in points),
-        min(y for _, y in points),
-        max(x for x, _ in points),
-        max(y for _, y in points),
-    )
-    if not all(math.isfinite(value) for value in bounds):
-        raise ValueError("PDF image has non-finite bounds")
-    return bounds
 
 
 def _manifest_payload(data: bytes, content_sha256: str) -> dict[str, Any]:
@@ -73,13 +44,9 @@ def _manifest_payload(data: bytes, content_sha256: str) -> dict[str, Any]:
             try:
                 text_page = page.get_textpage()
                 has_text = bool(text_page.get_text_range().strip())
-                page_images = page.get_objects(
-                    filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE],
-                    max_depth=64,
-                )
-                for image in page_images:
-                    left, bottom, right, top = _page_bounds(image)
-                    pixel_width, pixel_height = image.get_px_size()
+                for image in page_images(page, pdfium):
+                    left, bottom, right, top = image_bounds(image)
+                    pixel_width, pixel_height = image_pixel_size(image)
                     images.append(
                         {
                             "page_number": page_number + 1,

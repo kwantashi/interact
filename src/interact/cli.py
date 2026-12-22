@@ -7,9 +7,10 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from .engine import run_graph
-from .errors import InvalidGraphError, LibraryProblem, NoTextLayer, SourceProblem
+from .errors import ExportProblem, InvalidGraphError, LibraryProblem, SourceProblem
 from .format import graph_to_data, load_graph
 from . import library
 from .model import Graph
@@ -56,14 +57,63 @@ def _save_atomically(graph: Graph, path: str | Path) -> None:
             os.unlink(temporary_name)
 
 
-def _run(path: str, timing: bool, home: str | None) -> int:
+def _load_validated_graph(path: str) -> tuple[Graph | None, int]:
     graph = _load_recipe(path)
     if graph is None:
-        return 2
+        return None, 2
     errors = validate_graph(graph)
     if errors:
         _print_errors(errors)
-        return 1
+        return None, 1
+    return graph, 0
+
+
+def _node_failure_exit_code(failures: list[dict[str, str]]) -> int:
+    for failure in failures:
+        if failure["kind"] == "SourceProblem":
+            return 3
+        if failure["kind"] == "LibraryProblem":
+            return 5
+        if failure["kind"] == "NoTextLayer":
+            return 4
+    return 0
+
+
+def _display_run_diagnostics(result: dict[str, Any], timing: bool) -> int:
+    for failure in result["failures"]:
+        print(
+            f"node '{failure['node_id']}': {failure['message']}",
+            file=sys.stderr,
+        )
+    for warning in result["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
+    if timing:
+        for node_id, elapsed_ms in result["timings_ms"]:
+            print(f"{node_id}: {elapsed_ms:.3f} ms", file=sys.stderr)
+    return _node_failure_exit_code(result["failures"])
+
+
+def _display_run_result(result: dict[str, Any], timing: bool) -> int:
+    exit_code = _display_run_diagnostics(result, timing)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+    for text in result["viewer_texts"]:
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+    for gallery in result["galleries"]:
+        images = gallery["images"]
+        print(f"Gallery '{gallery['node_id']}': {len(images)} image(s)")
+        for image in images:
+            size = image["pixel_size"]
+            print(
+                f"  page {image['page_number']}, image {image['index_on_page']}: "
+                f"{size['width']}x{size['height']} pixels"
+            )
+    return exit_code
+
+
+def _warn_unpinned_sources(graph: Graph) -> None:
     for node in graph.nodes:
         if node.type == "pdf_source" and node.params.get("sha256") is None:
             print(
@@ -71,6 +121,13 @@ def _run(path: str, timing: bool, home: str | None) -> int:
                 "use 'python -m interact pin' to pin it",
                 file=sys.stderr,
             )
+
+
+def _run(path: str, timing: bool, home: str | None) -> int:
+    graph, load_code = _load_validated_graph(path)
+    if graph is None:
+        return load_code
+    _warn_unpinned_sources(graph)
     try:
         result = run_graph(graph, path, library_home=home)
     except InvalidGraphError as error:
@@ -82,23 +139,35 @@ def _run(path: str, timing: bool, home: str | None) -> int:
     except SourceProblem as error:
         print(str(error), file=sys.stderr)
         return 3
-    except NoTextLayer as error:
+    return _display_run_result(result, timing)
+
+
+def _export(path: str, out_dir: str, home: str | None) -> int:
+    graph, load_code = _load_validated_graph(path)
+    if graph is None:
+        return load_code
+    _warn_unpinned_sources(graph)
+    try:
+        result = run_graph(graph, path, library_home=home)
+    except InvalidGraphError as error:
+        _print_errors(error.errors)
+        return 1
+    except LibraryProblem as error:
         print(str(error), file=sys.stderr)
-        return 4
+        return 5
+    except SourceProblem as error:
+        print(str(error), file=sys.stderr)
+        return 3
 
-    for warning in result["warnings"]:
-        print(f"Warning: {warning}", file=sys.stderr)
-    if timing:
-        for node_id, elapsed_ms in result["timings_ms"]:
-            print(f"{node_id}: {elapsed_ms:.3f} ms", file=sys.stderr)
+    from .export import export_result
 
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
-    for text in result["viewer_texts"]:
-        sys.stdout.write(text)
-        if not text.endswith("\n"):
-            sys.stdout.write("\n")
-    return 0
+    try:
+        outputs = export_result(result, out_dir)
+    except ExportProblem as error:
+        print(str(error), file=sys.stderr)
+        return 6
+    print(f"Exported {len(outputs)} file(s) to {out_dir}")
+    return _display_run_diagnostics(result, False)
 
 
 def _run_library_command(args: argparse.Namespace, home: str | None) -> int:
@@ -127,7 +196,12 @@ def _run_library_command(args: argparse.Namespace, home: str | None) -> int:
             library.remove_entry(args.entry_id, home)
             print(f"Removed {args.entry_id}")
         else:
-            recipe = library.create_recipe(args.entry_id, args.recipe, home)
+            recipe = library.create_recipe(
+                args.entry_id,
+                args.recipe,
+                home,
+                images=args.images,
+            )
             print(recipe)
     except SourceProblem as error:
         print(str(error), file=sys.stderr)
@@ -183,6 +257,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_parser.add_argument("file")
     run_parser.add_argument("--timing", action="store_true")
     run_parser.add_argument("--home", dest="command_home")
+    export_parser = subparsers.add_parser("export", help="export recipe outputs")
+    export_parser.add_argument("file")
+    export_parser.add_argument("--out", required=True)
+    export_parser.add_argument("--home", dest="command_home")
     pin_parser = subparsers.add_parser("pin", help="pin source SHA-256 values")
     pin_parser.add_argument("file")
     pin_parser.add_argument("--home", dest="command_home")
@@ -202,12 +280,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     new_parser = subparsers.add_parser("new", help="create a library recipe")
     new_parser.add_argument("entry_id")
     new_parser.add_argument("recipe")
+    new_parser.add_argument("--images", action="store_true")
     new_parser.add_argument("--home", dest="command_home")
     args = parser.parse_args(argv)
     home = args.command_home if args.command_home is not None else args.global_home
 
     if args.command == "run":
         return _run(args.file, args.timing, home)
+    if args.command == "export":
+        return _export(args.file, args.out, home)
     if args.command == "pin":
         return _pin(args.file)
     if args.command in {"import", "list", "info", "status", "remove", "new"}:
