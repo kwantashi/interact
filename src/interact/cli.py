@@ -9,8 +9,9 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .engine import run_graph
-from .errors import InvalidGraphError, NoTextLayer, SourceProblem
+from .errors import InvalidGraphError, LibraryProblem, NoTextLayer, SourceProblem
 from .format import graph_to_data, load_graph
+from . import library
 from .model import Graph
 from .nodes import pdf_source
 from .registry import DEFAULT_REGISTRY
@@ -55,7 +56,7 @@ def _save_atomically(graph: Graph, path: str | Path) -> None:
             os.unlink(temporary_name)
 
 
-def _run(path: str, timing: bool) -> int:
+def _run(path: str, timing: bool, home: str | None) -> int:
     graph = _load_recipe(path)
     if graph is None:
         return 2
@@ -71,10 +72,13 @@ def _run(path: str, timing: bool) -> int:
                 file=sys.stderr,
             )
     try:
-        result = run_graph(graph, path)
+        result = run_graph(graph, path, library_home=home)
     except InvalidGraphError as error:
         _print_errors(error.errors)
         return 1
+    except LibraryProblem as error:
+        print(str(error), file=sys.stderr)
+        return 5
     except SourceProblem as error:
         print(str(error), file=sys.stderr)
         return 3
@@ -94,6 +98,43 @@ def _run(path: str, timing: bool) -> int:
         sys.stdout.write(text)
         if not text.endswith("\n"):
             sys.stdout.write("\n")
+    return 0
+
+
+def _run_library_command(args: argparse.Namespace, home: str | None) -> int:
+    try:
+        if args.command == "import":
+            print(library.import_pdf(args.pdf, home))
+        elif args.command == "list":
+            entries = library.list_entries(home)
+            if entries:
+                print(json.dumps(entries, indent=2, ensure_ascii=False))
+            else:
+                print("No library entries")
+        elif args.command == "info":
+            info = library.get_info(args.entry_id, home)
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+        elif args.command == "status":
+            statuses = library.get_status(home)
+            if statuses:
+                for entry in statuses:
+                    print(
+                        f"{entry['id']}\t{entry['status']}\t{entry['filename']}"
+                    )
+            else:
+                print("No library entries")
+        elif args.command == "remove":
+            library.remove_entry(args.entry_id, home)
+            print(f"Removed {args.entry_id}")
+        else:
+            recipe = library.create_recipe(args.entry_id, args.recipe, home)
+            print(recipe)
+    except SourceProblem as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    except LibraryProblem as error:
+        print(str(error), file=sys.stderr)
+        return 5
     return 0
 
 
@@ -133,20 +174,44 @@ def _pin(path: str) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m interact")
+    parser.add_argument("--home", dest="global_home")
     subparsers = parser.add_subparsers(dest="command", required=True)
     validate_parser = subparsers.add_parser("validate", help="validate a recipe")
     validate_parser.add_argument("file")
+    validate_parser.add_argument("--home", dest="command_home")
     run_parser = subparsers.add_parser("run", help="run a recipe")
     run_parser.add_argument("file")
     run_parser.add_argument("--timing", action="store_true")
+    run_parser.add_argument("--home", dest="command_home")
     pin_parser = subparsers.add_parser("pin", help="pin source SHA-256 values")
     pin_parser.add_argument("file")
+    pin_parser.add_argument("--home", dest="command_home")
+    import_parser = subparsers.add_parser("import", help="import a PDF into the library")
+    import_parser.add_argument("pdf")
+    import_parser.add_argument("--home", dest="command_home")
+    list_parser = subparsers.add_parser("list", help="list library entries")
+    list_parser.add_argument("--home", dest="command_home")
+    info_parser = subparsers.add_parser("info", help="show entry and manifest")
+    info_parser.add_argument("entry_id")
+    info_parser.add_argument("--home", dest="command_home")
+    status_parser = subparsers.add_parser("status", help="check origin file status")
+    status_parser.add_argument("--home", dest="command_home")
+    remove_parser = subparsers.add_parser("remove", help="remove a library entry")
+    remove_parser.add_argument("entry_id")
+    remove_parser.add_argument("--home", dest="command_home")
+    new_parser = subparsers.add_parser("new", help="create a library recipe")
+    new_parser.add_argument("entry_id")
+    new_parser.add_argument("recipe")
+    new_parser.add_argument("--home", dest="command_home")
     args = parser.parse_args(argv)
+    home = args.command_home if args.command_home is not None else args.global_home
 
     if args.command == "run":
-        return _run(args.file, args.timing)
+        return _run(args.file, args.timing, home)
     if args.command == "pin":
         return _pin(args.file)
+    if args.command in {"import", "list", "info", "status", "remove", "new"}:
+        return _run_library_command(args, home)
 
     graph = _load_recipe(args.file)
     if graph is None:

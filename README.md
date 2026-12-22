@@ -25,3 +25,24 @@ python -m interact run examples\valid.interact --timing
 `validate` checks the recipe without importing PDFium. `pin` stores each source
 file's current SHA-256 in the recipe. `run` resolves relative source paths from
 the recipe's folder and prints extracted text from viewer nodes.
+
+## Managed library
+
+The library defaults to `~\Interact` on Windows. Set `INTERACT_HOME` or pass
+`--home <dir>` to choose another location; a command-line `--home` takes
+precedence over the environment variable.
+
+```powershell
+python -m interact import path\to\file.pdf
+python -m interact list
+python -m interact info <entry-id>
+python -m interact status
+python -m interact new <entry-id> path\to\recipe.interact
+python -m interact run path\to\recipe.interact
+python -m interact remove <entry-id>
+```
+
+Imports retain a managed copy and cache metadata-only PDF manifests under the
+library home. `status` compares origins with their import-time baseline without
+changing that baseline. `new` creates a `library_source` recipe and refuses to
+overwrite an existing recipe.

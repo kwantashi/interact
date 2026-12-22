@@ -8,7 +8,7 @@ from typing import Any
 
 from .errors import InvalidGraphError, NoTextLayer
 from .model import Graph, NodeType
-from .nodes import extract_text, pdf_source, viewer
+from .nodes import extract_text, library_source, pdf_source, viewer
 from .registry import DEFAULT_REGISTRY
 from .validate import validate_graph
 
@@ -37,6 +37,7 @@ def run_graph(
     graph: Graph,
     recipe_path: str | Path,
     registry: Mapping[str, NodeType] = DEFAULT_REGISTRY,
+    library_home: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate and execute a graph, returning viewer text, warnings, and timings."""
     errors = validate_graph(graph, registry)
@@ -71,6 +72,9 @@ def run_graph(
         started = perf_counter()
         if node.type == "pdf_source":
             result = pdf_source.run(node.params, recipe_dir)
+            node_outputs = {"document": result}
+        elif node.type == "library_source":
+            result = library_source.run(node.params, library_home)
             node_outputs = {"document": result}
         elif node.type == "extract_text":
             result = extract_text.run(node_inputs["document"])

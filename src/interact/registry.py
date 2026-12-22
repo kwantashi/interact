@@ -12,6 +12,15 @@ DEFAULT_REGISTRY: dict[str, NodeType] = {
             "sha256": ParamSpec((str, type(None))),
         },
     ),
+    "library_source": NodeType(
+        type_id="library_source",
+        version=1,
+        outputs=(PortSpec("document", "Document"),),
+        params={
+            "entry_id": ParamSpec((str,), required=True),
+            "sha256": ParamSpec((str,), required=True),
+        },
+    ),
     "extract_text": NodeType(
         type_id="extract_text",
         version=1,

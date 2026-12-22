@@ -11,5 +11,9 @@ class SourceProblem(Exception):
     """A source file could not be read or processed."""
 
 
+class LibraryProblem(Exception):
+    """The managed library, index, or manifest cache could not be used."""
+
+
 class NoTextLayer(Exception):
     """The PDF contains no extractable text on any page."""
