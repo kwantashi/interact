@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 import statistics
 import subprocess
 import sys
@@ -507,6 +508,15 @@ def main() -> int:
                     str(work_dir / "exported"),
                 ],
             ),
+            (
+                "export (warm)",
+                [
+                    "export",
+                    str(recipes["both"]),
+                    "--out",
+                    str(work_dir / "warm-export"),
+                ],
+            ),
         ]
         measurements: dict[str, list[dict[str, Any]]] = {}
         for command_index, (name, command_args) in enumerate(commands):
@@ -514,6 +524,32 @@ def main() -> int:
             for trial in range(TRIAL_COUNT):
                 home = work_dir / f"home-{command_index}-{trial}"
                 home.mkdir()
+                if name == "export (warm)":
+                    warmup_output = work_dir / f"warmup-export-{trial}"
+                    warm_output = work_dir / f"warm-export-{trial}"
+                    warmup_args = [
+                        "export",
+                        str(recipes["both"]),
+                        "--out",
+                        str(warmup_output),
+                    ]
+                    warm_args = [
+                        "export",
+                        str(recipes["both"]),
+                        "--out",
+                        str(warm_output),
+                    ]
+                    try:
+                        _sample_process(warmup_args, home, root)
+                        measurements[name].append(
+                            _sample_process(warm_args, home, root)
+                        )
+                    finally:
+                        for output_dir in (warmup_output, warm_output):
+                            if output_dir.exists():
+                                shutil.rmtree(output_dir)
+                        shutil.rmtree(home)
+                    continue
                 output = (
                     work_dir / f"exported-{trial}"
                     if name == "export (both)"
@@ -527,9 +563,14 @@ def main() -> int:
                         "--out",
                         str(output),
                     ]
-                measurements[name].append(
-                    _sample_process(trial_args, home, root)
-                )
+                try:
+                    measurements[name].append(
+                        _sample_process(trial_args, home, root)
+                    )
+                finally:
+                    if output is not None and output.exists():
+                        shutil.rmtree(output)
+                    shutil.rmtree(home)
 
         versions = {
             "python": sys.version.split()[0],

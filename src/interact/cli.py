@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from . import cache
 from .engine import run_graph
 from .errors import ExportProblem, InvalidGraphError, LibraryProblem, SourceProblem
 from .format import graph_to_data, load_graph
@@ -164,7 +165,7 @@ def _export(path: str, out_dir: str, home: str | None) -> int:
     from .export import export_result
 
     try:
-        outputs = export_result(result, out_dir)
+        outputs = export_result(result, out_dir, cache_home=home)
     except ExportProblem as error:
         print(str(error), file=sys.stderr)
         return 6
@@ -284,24 +285,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     new_parser.add_argument("recipe")
     new_parser.add_argument("--images", action="store_true")
     new_parser.add_argument("--home", dest="command_home")
+    cache_parser = subparsers.add_parser("cache", help="inspect or clear the cache")
+    cache_subparsers = cache_parser.add_subparsers(
+        dest="cache_command",
+        required=True,
+    )
+    cache_status_parser = cache_subparsers.add_parser("status", help="show cache usage")
+    cache_status_parser.add_argument("--home", dest="command_home")
+    cache_clear_parser = cache_subparsers.add_parser("clear", help="remove cache files")
+    cache_clear_parser.add_argument("--home", dest="command_home")
     args = parser.parse_args(argv)
     home = args.command_home if args.command_home is not None else args.global_home
 
-    if args.command == "run":
-        return _run(args.file, args.timing, home)
-    if args.command == "export":
-        return _export(args.file, args.out, home)
-    if args.command == "pin":
-        return _pin(args.file)
-    if args.command in {"import", "list", "info", "status", "remove", "new"}:
-        return _run_library_command(args, home)
+    try:
+        cache.max_size_mb()
+    except ValueError as error:
+        parser.error(str(error))
 
-    graph = _load_recipe(args.file)
-    if graph is None:
-        return 2
-    errors = validate_graph(graph, DEFAULT_REGISTRY)
-    if errors:
-        _print_errors(errors)
-        return 1
-    print("OK")
-    return 0
+    if args.command == "cache":
+        try:
+            if args.cache_command == "status":
+                usage = cache.status(home)
+                print(f"Cache entries: {usage['entries']}")
+                print(
+                    f"Cache size: {usage['size_bytes']} bytes "
+                    f"({usage['size_bytes'] / (1024 * 1024):.2f} MiB)"
+                )
+                print(f"Cache cap: {usage['cap_mb']} MB")
+            else:
+                entries, size_bytes = cache.clear(home)
+                print(f"Cleared cache ({entries} entries, {size_bytes} bytes)")
+        except (OSError, ValueError, LibraryProblem) as error:
+            print(f"Cannot access cache: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    try:
+        if args.command == "run":
+            return _run(args.file, args.timing, home)
+        if args.command == "export":
+            return _export(args.file, args.out, home)
+        if args.command == "pin":
+            return _pin(args.file)
+        if args.command in {"import", "list", "info", "status", "remove", "new"}:
+            return _run_library_command(args, home)
+
+        graph = _load_recipe(args.file)
+        if graph is None:
+            return 2
+        errors = validate_graph(graph, DEFAULT_REGISTRY)
+        if errors:
+            _print_errors(errors)
+            return 1
+        print("OK")
+        return 0
+    finally:
+        cache.enforce_limit(home)

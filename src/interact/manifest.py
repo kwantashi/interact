@@ -227,6 +227,10 @@ def load_or_build_manifest(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         cached = None
     if _is_valid_manifest(cached, content_sha256):
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
         return cached, False
 
     payload = _manifest_payload(data, content_sha256)

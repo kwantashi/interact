@@ -60,6 +60,23 @@ library home. `status` compares origins with their import-time baseline without
 changing that baseline. `new` creates a `library_source` recipe and refuses to
 overwrite an existing recipe.
 
+## Result cache
+
+Interact caches extracted text and exported PNGs under `~\Interact\cache` by
+default. The cache is safe to delete and includes PDF metadata manifests.
+`INTERACT_CACHE_MAX_MB` sets the cache size limit in MiB and defaults to
+`2048`. Setting it to `0` disables cache reads and writes; the next
+cache-using command removes existing entries at completion. When over the
+limit, PNG entries are evicted before other cache entries, least-recently-used
+first.
+
+```powershell
+python -m interact cache status
+python -m interact cache clear
+```
+
+Clearing the cache does not remove library files or exports.
+
 ## Pick, group, and merge
 
 `pick` selects 1-based image indexes in the order listed by its `items`

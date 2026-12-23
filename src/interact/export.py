@@ -7,6 +7,7 @@ import tempfile
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
+from . import cache
 from .errors import ExportProblem
 from .pdf_images import container_matrix, page_images, transform_bounds
 
@@ -156,9 +157,16 @@ def _render_pdf_image(
         raise ExportProblem(f"Cannot export PDF image: {error}") from error
 
 
-def _encode_staged_image(image: Any, destination: Path) -> None:
+def _encode_staged_image(
+    image: Any,
+    destination: Path,
+    cache_home: str | Path | None,
+    cache_key: dict[str, Any] | None,
+) -> None:
     try:
         image.save(destination, format="PNG")
+        if cache_key is not None:
+            cache.write_file(cache_home, "png", cache_key, destination)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
         raise ExportProblem(f"Cannot export PDF image: {error}") from error
     finally:
@@ -175,11 +183,26 @@ def _check_image_worker(future: Future[None]) -> None:
 
 
 def _export_pdf_images(
-    image_jobs: list[tuple[dict[str, Any], Path]],
+    image_jobs: list[tuple[dict[str, Any], Path, dict[str, Any] | None]],
     source_documents: dict[str, dict[str, Any]],
     opened_sources: dict[str, dict[str, Any]],
+    cache_home: str | Path | None,
 ) -> None:
     if not image_jobs:
+        return
+
+    uncached_jobs = []
+    for reference, destination, cache_key in image_jobs:
+        cached_image = (
+            cache.read(cache_home, "png", cache_key)
+            if cache_key is not None
+            else None
+        )
+        if cached_image is None:
+            uncached_jobs.append((reference, destination, cache_key))
+        else:
+            destination.write_bytes(cached_image)
+    if not uncached_jobs:
         return
 
     worker_count = min(4, os.cpu_count() or 1)
@@ -187,7 +210,7 @@ def _export_pdf_images(
     pending: dict[Future[None], Path] = {}
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         try:
-            for reference, destination in image_jobs:
+            for reference, destination, cache_key in uncached_jobs:
                 if len(pending) >= pending_limit:
                     completed, _ = wait(
                         pending,
@@ -207,6 +230,8 @@ def _export_pdf_images(
                         _encode_staged_image,
                         image,
                         destination,
+                        cache_home,
+                        cache_key,
                     )
                 except BaseException:
                     image.close()
@@ -240,7 +265,11 @@ def _close_pdf_sources(opened_sources: dict[str, dict[str, Any]]) -> None:
         raise ExportProblem("Cannot close export PDF handle(s): " + "; ".join(errors))
 
 
-def export_result(result: dict[str, Any], out_dir: str | Path) -> list[Path]:
+def export_result(
+    result: dict[str, Any],
+    out_dir: str | Path,
+    cache_home: str | Path | None = None,
+) -> list[Path]:
     """Stage outputs and commit them without overwriting existing files."""
     directory = Path(out_dir).expanduser()
     try:
@@ -276,12 +305,14 @@ def export_result(result: dict[str, Any], out_dir: str | Path) -> list[Path]:
                         text = value if value.endswith("\n") else value + "\n"
                         staged_file.write_text(text, encoding="utf-8", newline="\n")
                     else:
-                        image_jobs.append((value, staged_file))
+                        cache_key = cache.png_key(value)
+                        image_jobs.append((value, staged_file, cache_key))
                     staged_files.append((staged_file, target))
                 _export_pdf_images(
                     image_jobs,
                     result["source_documents"],
                     opened_sources,
+                    cache_home,
                 )
             finally:
                 if opened_sources:

@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -14,6 +15,7 @@ from .errors import (
     NoTextLayer,
     SourceProblem,
 )
+from . import cache
 from .model import Graph, NodeType
 from .nodes import (
     extract_images,
@@ -72,12 +74,56 @@ def _run_library_source(
 
 
 def _run_extract_text(
-    _params: dict[str, Any],
+    params: dict[str, Any],
     inputs: dict[str, Any],
     _recipe_dir: Path,
-    _library_home: str | Path | None,
+    library_home: str | Path | None,
+    node_version: int = 1,
 ) -> _NodeExecution:
-    result = extract_text.run(inputs["document"])
+    document = inputs["document"]
+    key = None
+    result = None
+    source_sha256 = document.get("sha256")
+    if isinstance(source_sha256, str):
+        key = cache.text_key(
+            source_sha256,
+            "extract_text",
+            node_version,
+            params,
+        )
+        cached = cache.read(library_home, "text", key)
+        if cached is not None:
+            try:
+                cached_result = json.loads(cached)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                cached_result = None
+            if (
+                isinstance(cached_result, dict)
+                and set(cached_result) == {"text", "empty_pages", "has_text"}
+                and isinstance(cached_result["text"], str)
+                and isinstance(cached_result["empty_pages"], list)
+                and all(
+                    type(page_number) is int and page_number > 0
+                    for page_number in cached_result["empty_pages"]
+                )
+                and type(cached_result["has_text"]) is bool
+                and cached_result["has_text"]
+                == bool(cached_result["text"].strip())
+            ):
+                result = cached_result
+    if result is None:
+        result = extract_text.run(document)
+        if key is not None:
+            try:
+                cached_result = json.dumps(
+                    result,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            except (TypeError, ValueError):
+                pass
+            else:
+                cache.write(library_home, "text", key, cached_result)
     if not result["has_text"]:
         raise NoTextLayer("PDF has no text layer (no OCR in this slice)")
     warnings = []
@@ -253,12 +299,21 @@ def run_graph(
                 raise InvalidGraphError(
                     [f"node '{node.id}': no runtime implementation for '{node.type}'"]
                 )
-            execution = runner(
-                node.params,
-                node_inputs,
-                recipe_dir,
-                library_home,
-            )
+            if node.type == "extract_text":
+                execution = _run_extract_text(
+                    node.params,
+                    node_inputs,
+                    recipe_dir,
+                    library_home,
+                    node.type_version,
+                )
+            else:
+                execution = runner(
+                    node.params,
+                    node_inputs,
+                    recipe_dir,
+                    library_home,
+                )
         except (
             NoTextLayer,
             SourceProblem,
