@@ -70,15 +70,15 @@ def timed_run_graph(*args, **kwargs):
     return result
 cli.run_graph = timed_run_graph
 
-original_write_image = export._write_pdf_image
-def timed_write_image(*args, **kwargs):
+original_export_images = export._export_pdf_images
+def timed_export_images(*args, **kwargs):
     global png_seconds
     before = time.perf_counter()
     try:
-        return original_write_image(*args, **kwargs)
+        return original_export_images(*args, **kwargs)
     finally:
         png_seconds += time.perf_counter() - before
-export._write_pdf_image = timed_write_image
+export._export_pdf_images = timed_export_images
 
 command_started = time.perf_counter()
 return_code = cli.main(json.loads(sys.argv[1]))

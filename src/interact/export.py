@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 from .errors import ExportProblem
@@ -83,12 +84,11 @@ def _transform_form_image(image_object: Any, image: Any) -> Any:
     )
 
 
-def _write_pdf_image(
+def _render_pdf_image(
     reference: dict[str, Any],
     source_documents: dict[str, dict[str, Any]],
     opened_sources: dict[str, dict[str, Any]],
-    destination: Path,
-) -> None:
+) -> Any:
     try:
         import pypdfium2 as pdfium
         from PIL import Image
@@ -138,9 +138,10 @@ def _write_pdf_image(
                     converted = image.convert("RGB")
                 image.close()
                 image = converted
-            image.save(destination, format="PNG")
-        finally:
+            return image
+        except BaseException:
             image.close()
+            raise
     except ExportProblem:
         raise
     except (
@@ -153,6 +154,72 @@ def _write_pdf_image(
         RuntimeError,
     ) as error:
         raise ExportProblem(f"Cannot export PDF image: {error}") from error
+
+
+def _encode_staged_image(image: Any, destination: Path) -> None:
+    try:
+        image.save(destination, format="PNG")
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
+        raise ExportProblem(f"Cannot export PDF image: {error}") from error
+    finally:
+        image.close()
+
+
+def _check_image_worker(future: Future[None]) -> None:
+    try:
+        future.result()
+    except ExportProblem:
+        raise
+    except Exception as error:
+        raise ExportProblem(f"Cannot export PDF image: {error}") from error
+
+
+def _export_pdf_images(
+    image_jobs: list[tuple[dict[str, Any], Path]],
+    source_documents: dict[str, dict[str, Any]],
+    opened_sources: dict[str, dict[str, Any]],
+) -> None:
+    if not image_jobs:
+        return
+
+    worker_count = min(4, os.cpu_count() or 1)
+    pending_limit = worker_count * 2
+    pending: dict[Future[None], Path] = {}
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        try:
+            for reference, destination in image_jobs:
+                if len(pending) >= pending_limit:
+                    completed, _ = wait(
+                        pending,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for future in completed:
+                        pending.pop(future)
+                        _check_image_worker(future)
+
+                image = _render_pdf_image(
+                    reference,
+                    source_documents,
+                    opened_sources,
+                )
+                try:
+                    future = executor.submit(
+                        _encode_staged_image,
+                        image,
+                        destination,
+                    )
+                except BaseException:
+                    image.close()
+                    raise
+                pending[future] = destination
+
+            for future, _ in list(pending.items()):
+                _check_image_worker(future)
+                pending.pop(future)
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
 
 
 def _close_pdf_sources(opened_sources: dict[str, dict[str, Any]]) -> None:
@@ -201,6 +268,7 @@ def export_result(result: dict[str, Any], out_dir: str | Path) -> list[Path]:
         ) as temporary_directory:
             staging = Path(temporary_directory)
             staged_files = []
+            image_jobs = []
             try:
                 for (name, kind, value), target in zip(planned, targets):
                     staged_file = staging / name
@@ -208,13 +276,13 @@ def export_result(result: dict[str, Any], out_dir: str | Path) -> list[Path]:
                         text = value if value.endswith("\n") else value + "\n"
                         staged_file.write_text(text, encoding="utf-8", newline="\n")
                     else:
-                        _write_pdf_image(
-                            value,
-                            result["source_documents"],
-                            opened_sources,
-                            staged_file,
-                        )
+                        image_jobs.append((value, staged_file))
                     staged_files.append((staged_file, target))
+                _export_pdf_images(
+                    image_jobs,
+                    result["source_documents"],
+                    opened_sources,
+                )
             finally:
                 if opened_sources:
                     _close_pdf_sources(opened_sources)

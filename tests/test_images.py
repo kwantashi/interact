@@ -12,7 +12,9 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from interact.errors import ExportProblem
+import interact.export as export_module
 from interact.export import export_result
+from interact.cli import main as cli_main
 from interact.engine import run_graph
 from interact.format import load_graph
 from interact.manifest import load_or_build_manifest
@@ -342,6 +344,58 @@ def test_export_writes_text_and_transparent_images_deterministically(tmp_path):
     assert pdf_path.exists()
 
 
+def test_parallel_export_is_byte_identical_with_one_and_four_workers(
+    tmp_path,
+    monkeypatch,
+):
+    create_image_pdf(tmp_path / "source.pdf", transparent=True)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+
+    monkeypatch.setattr(export_module.os, "cpu_count", lambda: 1)
+    one_worker = export_result(result, tmp_path / "one-worker")
+    monkeypatch.setattr(export_module.os, "cpu_count", lambda: 4)
+    four_workers = export_result(result, tmp_path / "four-workers")
+
+    assert [path.name for path in one_worker] == [
+        path.name for path in four_workers
+    ]
+    assert [path.read_bytes() for path in one_worker] == [
+        path.read_bytes() for path in four_workers
+    ]
+
+
+def test_parallel_worker_failure_returns_six_and_removes_staging(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    out_dir = tmp_path / "out"
+    original_encode = export_module._encode_staged_image
+
+    def fail_second_image(image, destination):
+        if destination.name == "image-0002.png":
+            image.close()
+            raise OSError("simulated PNG write failure")
+        original_encode(image, destination)
+
+    monkeypatch.setattr(export_module, "_encode_staged_image", fail_second_image)
+
+    exit_code = cli_main(["export", str(recipe), "--out", str(out_dir)])
+
+    assert exit_code == 6
+    assert "Cannot export PDF image" in capsys.readouterr().err
+    assert list(out_dir.iterdir()) == []
+
+
 def test_export_preserves_direct_and_form_image_transforms_and_scaled_resolution(
     tmp_path,
 ):
@@ -462,7 +516,6 @@ def test_export_stages_each_image_and_rolls_back_failed_move(tmp_path, monkeypat
         if render_calls == 2:
             staging_dirs = [path for path in out_dir.iterdir() if path.is_dir()]
             assert len(staging_dirs) == 1
-            assert list(staging_dirs[0].iterdir())
             assert not list(out_dir.glob("image-*.png"))
         return original_get_bitmap(image, *args, **kwargs)
 
