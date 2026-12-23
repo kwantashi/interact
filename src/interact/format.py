@@ -44,7 +44,7 @@ def graph_from_data(value: Any) -> Graph:
     data, extra, missing = _object(
         value,
         {"format_version", "nodes", "links"},
-        {"format_version", "nodes", "links"},
+        {"format_version", "nodes", "links", "ui"},
         "graph",
         errors,
     )
@@ -108,6 +108,8 @@ def graph_from_data(value: Any) -> Graph:
         format_version=data.get("format_version"),
         nodes=nodes,
         links=links,
+        ui=data.get("ui"),
+        ui_present="ui" in data,
         extra=extra,
         missing=missing,
         format_errors=errors,
@@ -150,6 +152,8 @@ def graph_to_data(graph: Graph) -> dict[str, Any]:
         "nodes": nodes,
         "links": links,
     }
+    if graph.ui_present or graph.ui is not None:
+        data["ui"] = graph.ui
     data.update(graph.extra)
     return data
 

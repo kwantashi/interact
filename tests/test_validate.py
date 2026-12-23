@@ -57,6 +57,44 @@ def test_valid_graph_has_no_errors():
     assert validate_graph(valid_graph()) == []
 
 
+def test_ui_positions_validate_even_for_unknown_node_ids():
+    data = valid_data()
+    data["ui"] = {
+        "nodes": {
+            "source": {"pos": [1.5, -2]},
+            "not-in-graph": {"pos": [0, 0]},
+        }
+    }
+
+    assert validate_graph(graph_from_data(data)) == []
+
+
+@pytest.mark.parametrize(
+    "ui",
+    [
+        None,
+        [],
+        {},
+        {"other": {}},
+        {"nodes": []},
+        {"nodes": {"source": None}},
+        {"nodes": {"source": {}}},
+        {"nodes": {"source": {"pos": [1]}}},
+        {"nodes": {"source": {"pos": [1, 2, 3]}}},
+        {"nodes": {"source": {"pos": [True, 2]}}},
+        {"nodes": {"source": {"pos": [1, float("nan")]}}},
+        {"nodes": {"source": {"pos": [1, float("inf")]}}},
+        {"nodes": {"source": {"pos": [1, 2], "other": 3}}},
+        {"nodes": {"source": {"pos": "1,2"}}},
+    ],
+)
+def test_invalid_ui_shapes_are_rejected(ui):
+    data = valid_data()
+    data["ui"] = ui
+
+    assert validate_graph(graph_from_data(data))
+
+
 def test_duplicate_node_ids_are_reported():
     data = valid_data()
     data["nodes"][1]["id"] = "source"
@@ -352,6 +390,21 @@ def test_load_save_load_preserves_equal_graph(tmp_path):
     input_path.write_text(json.dumps(valid_data()), encoding="utf-8")
     graph = load_graph(input_path)
     save_graph(graph, output_path)
+    assert load_graph(output_path) == graph
+
+
+def test_load_save_round_trip_preserves_ui_positions(tmp_path):
+    data = valid_data()
+    data["ui"] = {"nodes": {"source": {"pos": [12.5, -4]}}}
+    input_path = tmp_path / "source.interact"
+    output_path = tmp_path / "saved.interact"
+    input_path.write_text(json.dumps(data), encoding="utf-8")
+
+    graph = load_graph(input_path)
+    assert validate_graph(graph) == []
+    save_graph(graph, output_path)
+
+    assert json.loads(output_path.read_text(encoding="utf-8")) == data
     assert load_graph(output_path) == graph
 
 

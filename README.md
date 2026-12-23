@@ -29,6 +29,20 @@ gallery image references in page and PDF object order without decoding them.
 Image and text branches are independent: a text extraction failure does not
 prevent a connected gallery branch from running.
 
+Recipes may include optional node-editor layout metadata without changing
+`format_version`:
+
+```json
+"ui": {
+  "nodes": {
+    "source": {"pos": [100, 200]}
+  }
+}
+```
+
+Each position is a pair of finite numbers. Layout metadata is preserved by
+loading, saving, and `pin`, and does not affect graph execution or cache keys.
+
 Use `export` to write viewer text and gallery images without overwriting files:
 
 ```powershell

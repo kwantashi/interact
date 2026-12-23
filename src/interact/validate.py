@@ -1,5 +1,6 @@
 """Pure graph validation; this module performs no file or console I/O."""
 
+import math
 from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
@@ -33,6 +34,54 @@ def _validate_special_param(node_type: str, name: str, value: Any) -> str | None
         if len(set(value)) != len(value):
             return "must contain unique integers"
     return None
+
+
+def _validate_ui(ui: Any) -> list[str]:
+    errors = []
+    if not isinstance(ui, dict):
+        return ["graph.ui must be a JSON object"]
+
+    if "nodes" not in ui:
+        errors.append("graph.ui: missing required key 'nodes'")
+    for key in ui:
+        if key != "nodes":
+            errors.append(f"graph.ui: unknown key '{key}'")
+
+    nodes = ui.get("nodes")
+    if not isinstance(nodes, dict):
+        errors.append("graph.ui.nodes must be a JSON object")
+        return errors
+
+    for node_id, entry in nodes.items():
+        prefix = f"graph.ui.nodes[{node_id!r}]"
+        if not isinstance(node_id, str):
+            errors.append("graph.ui.nodes keys must be node ids (strings)")
+        if not isinstance(entry, dict):
+            errors.append(f"{prefix} must be a JSON object")
+            continue
+        if "pos" not in entry:
+            errors.append(f"{prefix}: missing required key 'pos'")
+        for key in entry:
+            if key != "pos":
+                errors.append(f"{prefix}: unknown key '{key}'")
+
+        position = entry.get("pos")
+        if not isinstance(position, list) or len(position) != 2:
+            errors.append(f"{prefix}.pos must be a list of exactly two finite numbers")
+            continue
+        if any(
+            not (
+                type(coordinate) is int
+                or (
+                    type(coordinate) is float
+                    and math.isfinite(coordinate)
+                )
+            )
+            for coordinate in position
+        ):
+            errors.append(f"{prefix}.pos must be a list of exactly two finite numbers")
+
+    return errors
 
 
 def _check_cycle(adjacency: dict[str, set[str]]) -> list[str] | None:
@@ -95,6 +144,8 @@ def validate_graph(
         errors.append(f"graph: unknown key '{field}'")
     if type(graph.format_version) is not int or graph.format_version != 1:
         errors.append("graph: format_version must be integer 1")
+    if graph.ui_present or graph.ui is not None:
+        errors.extend(_validate_ui(graph.ui))
 
     nodes_by_id: dict[str, Node] = {}
     seen_ids: set[str] = set()

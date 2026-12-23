@@ -10,7 +10,7 @@ import pytest
 from reportlab.pdfgen import canvas
 
 from interact.engine import run_graph
-from interact.format import load_graph
+from interact.format import graph_from_data, load_graph
 from interact.nodes import extract_text
 
 
@@ -151,6 +151,9 @@ def test_timing_is_reported_per_node_on_stderr(tmp_path):
 def test_pin_stores_digest_atomically_and_run_accepts_it(tmp_path):
     source = create_pdf(tmp_path / "source.pdf", ["pinned"])
     recipe = create_recipe(tmp_path / "recipe.interact")
+    recipe_data = json.loads(recipe.read_text(encoding="utf-8"))
+    recipe_data["ui"] = {"nodes": {"source": {"pos": [90, 140]}}}
+    recipe.write_text(json.dumps(recipe_data), encoding="utf-8")
     source_before = source.read_bytes()
 
     result = cli("pin", recipe)
@@ -160,6 +163,7 @@ def test_pin_stores_digest_atomically_and_run_accepts_it(tmp_path):
     assert saved["nodes"][0]["params"]["sha256"] == hashlib.sha256(
         source_before
     ).hexdigest()
+    assert saved["ui"] == recipe_data["ui"]
     assert source.read_bytes() == source_before
     assert {path.name for path in tmp_path.iterdir()} == {
         "source.pdf",
@@ -170,6 +174,24 @@ def test_pin_stores_digest_atomically_and_run_accepts_it(tmp_path):
     assert run_result.returncode == 0
     assert run_result.stdout == b"pinned\n"
     assert b"not pinned" not in run_result.stderr
+
+
+def test_run_result_and_text_cache_ignore_ui_positions(tmp_path, monkeypatch):
+    create_pdf(tmp_path / "source.pdf", ["layout does not affect output"])
+    recipe = create_recipe(tmp_path / "recipe.interact")
+    recipe_data = json.loads(recipe.read_text(encoding="utf-8"))
+    graph_without_ui = graph_from_data(recipe_data)
+    recipe_data["ui"] = {"nodes": {"source": {"pos": [100, 200]}}}
+    graph_with_ui = graph_from_data(recipe_data)
+    home = tmp_path / "home"
+
+    ticks = iter(range(100))
+    monkeypatch.setattr("interact.engine.perf_counter", lambda: next(ticks))
+    result_without_ui = run_graph(graph_without_ui, recipe, library_home=home)
+    result_with_ui = run_graph(graph_with_ui, recipe, library_home=home)
+
+    assert result_with_ui == result_without_ui
+    assert len(list((home / "cache" / "results" / "text").glob("*.entry"))) == 1
 
 
 def test_pin_can_update_a_stale_digest(tmp_path):
