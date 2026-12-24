@@ -247,6 +247,42 @@ def test_cache_limit_evicts_pngs_first_then_other_entries_by_lru(
     assert manifest_path.exists()
 
 
+def test_cache_thumbnail_entries_share_non_png_eviction_priority(
+    tmp_path,
+    monkeypatch,
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("INTERACT_CACHE_MAX_MB", "1")
+    png_key = {
+        "source_sha256": "a" * 64,
+        "page": 1,
+        "image_index": 1,
+        "version": 1,
+    }
+    thumb_key = {**png_key, "max_size": 256}
+    text_key = {
+        "source_sha256": "b" * 64,
+        "node_type": "extract_text",
+        "node_version": 1,
+        "params": {},
+    }
+    cache.write(home, "png", png_key, b"p" * (500 * 1024))
+    cache.write(home, "thumb", thumb_key, b"h" * (500 * 1024))
+    cache.write(home, "text", text_key, b"t" * (200 * 1024))
+
+    png_path = _entry_path(home, "png", png_key)
+    thumb_path = _entry_path(home, "thumb", thumb_key)
+    text_path = _entry_path(home, "text", text_key)
+    for path, atime in ((png_path, 10), (thumb_path, 20), (text_path, 30)):
+        os.utime(path, ns=(atime * 1_000_000_000, path.stat().st_mtime_ns))
+
+    cache.enforce_limit(home)
+
+    assert not png_path.exists()
+    assert thumb_path.exists()
+    assert text_path.exists()
+
+
 def test_cache_status_clear_and_missing_directory(tmp_path):
     home = tmp_path / "home"
     library_file = home / "library" / "keep.pdf"

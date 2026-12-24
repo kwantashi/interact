@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ import pytest
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
+from interact import cache
 from interact.errors import ExportCancelled, ExportProblem
 import interact.export as export_module
 from interact.export import export_result
@@ -20,6 +22,7 @@ from interact.engine import run_graph
 from interact.format import load_graph
 from interact.manifest import load_or_build_manifest
 from interact.nodes import extract_images
+from interact.thumbnails import render_thumbnails
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -367,6 +370,192 @@ def test_parallel_export_is_byte_identical_with_one_and_four_workers(
     assert [path.read_bytes() for path in one_worker] == [
         path.read_bytes() for path in four_workers
     ]
+
+
+def test_thumbnails_fit_without_upscaling(tmp_path):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    references = result["galleries"][0]["images"]
+    thumbnails = []
+
+    assert render_thumbnails(
+        references,
+        result["source_documents"],
+        lambda position, png: thumbnails.append((position, png)),
+        max_size=2,
+        cache_home=tmp_path / "cache",
+    )
+
+    assert [position for position, _ in thumbnails] == list(range(len(references)))
+    for reference, (_, png_bytes) in zip(references, thumbnails):
+        with Image.open(BytesIO(png_bytes)) as thumbnail:
+            assert max(thumbnail.size) <= 2
+            assert thumbnail.width <= reference["pixel_size"]["width"]
+            assert thumbnail.height <= reference["pixel_size"]["height"]
+
+
+def test_rotated_thumbnail_matches_export_orientation(tmp_path):
+    create_transformed_image_pdf(tmp_path / "source.pdf")
+    recipe = create_recipe(
+        tmp_path / "rotated.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    references = result["galleries"][0]["images"]
+    export_paths = export_result(result, tmp_path / "export")
+    thumbnails = []
+
+    assert render_thumbnails(
+        references,
+        result["source_documents"],
+        lambda position, png: thumbnails.append((position, png)),
+        max_size=8,
+        cache_home=tmp_path / "cache",
+    )
+
+    assert [Image.open(path).convert("RGB").tobytes() for path in export_paths] == [
+        Image.open(BytesIO(png)).convert("RGB").tobytes()
+        for _, png in thumbnails
+    ]
+
+
+def test_warm_thumbnails_skip_pdfium_render(tmp_path, monkeypatch):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "images.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    references = result["galleries"][0]["images"]
+    cache_home = tmp_path / "cache"
+    original_render = export_module._render_pdf_image
+    render_count = 0
+
+    def count_render(*args, **kwargs):
+        nonlocal render_count
+        render_count += 1
+        return original_render(*args, **kwargs)
+
+    monkeypatch.setattr(export_module, "_render_pdf_image", count_render)
+    cold = []
+    warm = []
+
+    assert render_thumbnails(
+        references,
+        result["source_documents"],
+        lambda position, png: cold.append((position, png)),
+        cache_home=cache_home,
+    )
+    cold_render_count = render_count
+    assert cold_render_count == len(references)
+
+    assert render_thumbnails(
+        references,
+        result["source_documents"],
+        lambda position, png: warm.append((position, png)),
+        cache_home=cache_home,
+    )
+
+    assert render_count == cold_render_count
+    assert warm == cold
+
+
+def test_thumbnail_cancellation_stops_after_callback_and_corrupt_entry_rebuilds(
+    tmp_path,
+    monkeypatch,
+):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "images.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    references = result["galleries"][0]["images"]
+    cache_home = tmp_path / "cache"
+    first_bytes = []
+    assert render_thumbnails(
+        references[:1],
+        result["source_documents"],
+        lambda _position, png: first_bytes.append(png),
+        cache_home=cache_home,
+    )
+
+    key = cache.thumbnail_key(references[0], 256)
+    entry_path = cache._entry_path(cache_home, "thumb", key)
+    assert entry_path is not None
+    original_entry = entry_path.read_bytes()
+    header, payload = original_entry.split(b"\n", 1)
+    entry_path.write_bytes(header + b"\n" + payload[:-1] + bytes([payload[-1] ^ 1]))
+    original_render = export_module._render_pdf_image
+    rendered = 0
+
+    def count_render(*args, **kwargs):
+        nonlocal rendered
+        rendered += 1
+        return original_render(*args, **kwargs)
+
+    monkeypatch.setattr(export_module, "_render_pdf_image", count_render)
+    rebuilt = []
+    assert render_thumbnails(
+        references[:1],
+        result["source_documents"],
+        lambda _position, png: rebuilt.append(png),
+        cache_home=cache_home,
+    )
+    assert rebuilt == first_bytes
+    assert rendered == 1
+    assert cache.read(cache_home, "thumb", key) == rebuilt[0]
+
+    cancel = Event()
+    delivered = []
+
+    def cancel_after_first(position, png):
+        delivered.append((position, png))
+        cancel.set()
+
+    assert not render_thumbnails(
+        references,
+        result["source_documents"],
+        cancel_after_first,
+        cache_home=cache_home,
+        cancel=cancel,
+    )
+    assert len(delivered) == 1
+
+
+def test_thumbnail_closes_pdf_handles_when_callback_fails(tmp_path, monkeypatch):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "images.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    original_close = export_module._close_pdf_sources
+    closed_sources = []
+
+    def track_close(opened_sources):
+        original_close(opened_sources)
+        closed_sources.append(tuple(opened_sources))
+
+    def fail_callback(_position, _png):
+        raise RuntimeError("thumbnail callback failed")
+
+    monkeypatch.setattr(export_module, "_close_pdf_sources", track_close)
+
+    with pytest.raises(RuntimeError, match="thumbnail callback failed"):
+        render_thumbnails(
+            result["galleries"][0]["images"],
+            result["source_documents"],
+            fail_callback,
+            cache_home=tmp_path / "cache",
+        )
+
+    assert len(closed_sources) == 1
+    assert len(closed_sources[0]) == 1
 
 
 def test_export_cancelled_after_first_image_leaves_no_outputs_and_can_retry(

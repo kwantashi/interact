@@ -16,7 +16,7 @@ from .library import resolve_home
 DEFAULT_MAX_MB = 2048
 EXPORT_CACHE_VERSION = 1
 _ENTRY_VERSION = 1
-_KINDS = {"png", "text"}
+_KINDS = {"png", "text", "thumb"}
 
 
 def max_size_mb() -> int:
@@ -37,6 +37,21 @@ def png_key(reference: dict[str, Any]) -> dict[str, Any]:
         "source_sha256": reference["source_sha256"],
         "page": reference["page_number"],
         "image_index": reference["index_on_page"],
+        "export_version": EXPORT_CACHE_VERSION,
+        "pypdfium2_version": version("pypdfium2"),
+        "pillow_version": version("Pillow"),
+    }
+
+
+def thumbnail_key(
+    reference: dict[str, Any],
+    max_size: int,
+) -> dict[str, Any]:
+    return {
+        "source_sha256": reference["source_sha256"],
+        "page": reference["page_number"],
+        "image_index": reference["index_on_page"],
+        "max_size": max_size,
         "export_version": EXPORT_CACHE_VERSION,
         "pypdfium2_version": version("pypdfium2"),
         "pillow_version": version("Pillow"),

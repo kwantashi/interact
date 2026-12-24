@@ -72,6 +72,14 @@ each image and immediately before commit. Cancellation raises
 image workers to finish. Export does not emit progress events or produce
 thumbnails.
 
+For UI previews, `interact.thumbnails.render_thumbnails(references,
+source_documents, on_thumbnail, max_size=256, cache_home=None, cancel=None)`
+renders PNG thumbnails synchronously on the calling thread. It calls
+`on_thumbnail(position_in_list, png_bytes)` for each reference, preserves
+orientation and transforms from export, keeps the aspect ratio, and never
+upscales. It returns `False` when cancelled and `True` on completion. Entries
+are cached under kind `thumb` and share the non-PNG cache eviction priority.
+
 Recipes may include optional node-editor layout metadata without changing
 `format_version`:
 
