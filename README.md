@@ -29,13 +29,46 @@ gallery image references in page and PDF object order without decoding them.
 Image and text branches are independent: a text extraction failure does not
 prevent a connected gallery branch from running.
 
+`run_graph` accepts an optional `on_event` callback. It is called synchronously
+on the calling thread with one of these event shapes:
+
+```python
+{"type": "node_started", "node_id": str}
+{"type": "node_finished", "node_id": str}
+{"type": "node_failed", "node_id": str, "kind": str, "message": str}
+{"type": "node_skipped", "node_id": str}
+```
+
+Exceptions raised by the callback propagate. The result's `node_outputs` maps
+successful node IDs to output-port names and values; failed and skipped nodes
+are omitted, and successful nodes without output ports have `{}`.
+
+The output values have these shapes:
+
+- `Text` is a `str`.
+- `Image` is a list of references shaped as
+  `{"source_sha256": str, "page_number": int, "index_on_page": int,
+  "pixel_size": {"width": int, "height": int}}`. `extract_images` and `pick`
+  produce this value.
+- A PDF `Document` from `pdf_source` is
+  `{"data": bytes, "sha256": str, "path": str}`. A library `Document` from
+  `library_source` is
+  `{"data": bytes, "sha256": str, "entry_id": str, "filename": str}`.
+- A `Document` from `group` is
+  `{"kind": "image_group", "images": list[Image]}`.
+
+`extract_text` and `merge` produce `Text`; `viewer` and `gallery` have no
+output ports.
+
 Recipes may include optional node-editor layout metadata without changing
 `format_version`:
 
 ```json
-"ui": {
-  "nodes": {
-    "source": {"pos": [100, 200]}
+{
+  "ui": {
+    "nodes": {
+      "source": {"pos": [100, 200]}
+    }
   }
 }
 ```

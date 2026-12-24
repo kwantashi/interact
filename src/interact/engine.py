@@ -243,6 +243,7 @@ def run_graph(
     recipe_path: str | Path,
     registry: Mapping[str, NodeType] = DEFAULT_REGISTRY,
     library_home: str | Path | None = None,
+    on_event: Callable[[dict[str, str]], None] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute a graph, returning viewer text, warnings, and timings."""
     errors = validate_graph(graph, registry)
@@ -277,6 +278,8 @@ def run_graph(
             for source_node, _ in sources
         ]
         if any(source_node not in outputs for source_node in dependencies):
+            if on_event is not None:
+                on_event({"type": "node_skipped", "node_id": node_id})
             continue
         node_inputs = {
             port.name: (
@@ -292,6 +295,8 @@ def run_graph(
             for port in node_type.inputs
         }
 
+        if on_event is not None:
+            on_event({"type": "node_started", "node_id": node_id})
         started = perf_counter()
         try:
             runner = _NODE_RUNNERS.get(node.type)
@@ -327,6 +332,15 @@ def run_graph(
                     "message": str(error),
                 }
             )
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": "node_failed",
+                        "node_id": node_id,
+                        "kind": type(error).__name__,
+                        "message": str(error),
+                    }
+                )
         else:
             outputs[node_id] = execution.outputs
             if execution.source_document is not None:
@@ -346,6 +360,8 @@ def run_graph(
                 f"node '{node.id}': {warning}"
                 for warning in execution.warnings
             )
+            if on_event is not None:
+                on_event({"type": "node_finished", "node_id": node_id})
         finally:
             timings.append((node.id, (perf_counter() - started) * 1000))
 
@@ -357,4 +373,5 @@ def run_graph(
         "failures": failures,
         "warnings": warnings,
         "timings_ms": timings,
+        "node_outputs": outputs,
     }

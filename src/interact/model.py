@@ -59,8 +59,8 @@ class Graph:
     format_version: Any = None
     nodes: list[Node] = field(default_factory=list)
     links: list[Link] = field(default_factory=list)
-    ui: Any = None
-    ui_present: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
     missing: tuple[str, ...] = ()
     format_errors: list[str] = field(default_factory=list)
+    ui: Any = None
+    ui_present: bool = False

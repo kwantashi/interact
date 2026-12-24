@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from threading import get_ident
 
 import pypdfium2
 import pytest
@@ -192,6 +193,165 @@ def test_run_result_and_text_cache_ignore_ui_positions(tmp_path, monkeypatch):
 
     assert result_with_ui == result_without_ui
     assert len(list((home / "cache" / "results" / "text").glob("*.entry"))) == 1
+
+
+def test_run_graph_reports_events_and_outputs_on_calling_thread(tmp_path):
+    create_pdf(tmp_path / "source.pdf", ["event output"])
+    recipe = create_recipe(tmp_path / "recipe.interact")
+    graph = load_graph(recipe)
+    result_without_callback = run_graph(graph, recipe)
+    events = []
+    callback_threads = []
+
+    def on_event(event):
+        events.append(event)
+        callback_threads.append(get_ident())
+
+    result = run_graph(graph, recipe, on_event=on_event)
+
+    assert events == [
+        {"type": "node_started", "node_id": "source"},
+        {"type": "node_finished", "node_id": "source"},
+        {"type": "node_started", "node_id": "extract"},
+        {"type": "node_finished", "node_id": "extract"},
+        {"type": "node_started", "node_id": "viewer"},
+        {"type": "node_finished", "node_id": "viewer"},
+    ]
+    assert set(callback_threads) == {get_ident()}
+    assert result["node_outputs"]["source"]["document"]["sha256"]
+    assert result["node_outputs"]["extract"] == {"text": "event output"}
+    assert result["node_outputs"]["viewer"] == {}
+    assert result_without_callback["node_outputs"] == result["node_outputs"]
+    assert result_without_callback["viewer_texts"] == result["viewer_texts"]
+
+
+def test_run_graph_reports_failure_skip_and_continues_independent_branch(tmp_path):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+
+    image_path = tmp_path / "embedded.png"
+    Image.new("RGB", (16, 16), (120, 40, 200)).save(image_path)
+    source_path = tmp_path / "source.pdf"
+    document = canvas.Canvas(str(source_path), pagesize=(300, 400))
+    document.drawImage(
+        ImageReader(str(image_path)),
+        20,
+        100,
+        width=100,
+        height=100,
+    )
+    document.showPage()
+    document.save()
+
+    recipe = tmp_path / "branches.interact"
+    recipe_data = {
+        "format_version": 1,
+        "nodes": [
+            {
+                "id": "source",
+                "type": "pdf_source",
+                "type_version": 1,
+                "name": "Source",
+                "params": {"path": "source.pdf", "sha256": None},
+            },
+            {
+                "id": "text",
+                "type": "extract_text",
+                "type_version": 1,
+                "name": "Text",
+                "params": {},
+            },
+            {
+                "id": "viewer",
+                "type": "viewer",
+                "type_version": 1,
+                "name": "Viewer",
+                "params": {},
+            },
+            {
+                "id": "images",
+                "type": "extract_images",
+                "type_version": 1,
+                "name": "Images",
+                "params": {},
+            },
+            {
+                "id": "gallery",
+                "type": "gallery",
+                "type_version": 1,
+                "name": "Gallery",
+                "params": {},
+            },
+        ],
+        "links": [
+            {
+                "from": {"node": "source", "port": "document"},
+                "to": {"node": "text", "port": "document"},
+            },
+            {
+                "from": {"node": "text", "port": "text"},
+                "to": {"node": "viewer", "port": "content"},
+            },
+            {
+                "from": {"node": "source", "port": "document"},
+                "to": {"node": "images", "port": "document"},
+            },
+            {
+                "from": {"node": "images", "port": "images"},
+                "to": {"node": "gallery", "port": "images"},
+            },
+        ],
+    }
+    recipe.write_text(json.dumps(recipe_data), encoding="utf-8")
+    graph = load_graph(recipe)
+    events = []
+
+    result = run_graph(graph, recipe, on_event=events.append)
+
+    assert [event["type"] for event in events] == [
+        "node_started",
+        "node_finished",
+        "node_started",
+        "node_failed",
+        "node_started",
+        "node_finished",
+        "node_skipped",
+        "node_started",
+        "node_finished",
+    ]
+    assert [event["node_id"] for event in events] == [
+        "source",
+        "source",
+        "text",
+        "text",
+        "images",
+        "images",
+        "viewer",
+        "gallery",
+        "gallery",
+    ]
+    assert events[3] == {
+        "type": "node_failed",
+        "node_id": "text",
+        "kind": "NoTextLayer",
+        "message": "PDF has no text layer (no OCR in this slice)",
+    }
+    assert result["node_outputs"]["images"]["images"]
+    assert result["node_outputs"]["gallery"] == {}
+    assert "text" not in result["node_outputs"]
+    assert "viewer" not in result["node_outputs"]
+
+
+def test_run_graph_propagates_callback_exceptions(tmp_path):
+    create_pdf(tmp_path / "source.pdf", ["callback exception"])
+    recipe = create_recipe(tmp_path / "recipe.interact")
+    graph = load_graph(recipe)
+
+    def failing_callback(_event):
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(RuntimeError, match="callback failed"):
+        run_graph(graph, recipe, on_event=failing_callback)
 
 
 def test_pin_can_update_a_stale_digest(tmp_path):
