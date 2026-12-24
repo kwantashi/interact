@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 import pypdfium2
 from PIL import Image
@@ -11,7 +12,7 @@ import pytest
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from interact.errors import ExportProblem
+from interact.errors import ExportCancelled, ExportProblem
 import interact.export as export_module
 from interact.export import export_result
 from interact.cli import main as cli_main
@@ -366,6 +367,129 @@ def test_parallel_export_is_byte_identical_with_one_and_four_workers(
     assert [path.read_bytes() for path in one_worker] == [
         path.read_bytes() for path in four_workers
     ]
+
+
+def test_export_cancelled_after_first_image_leaves_no_outputs_and_can_retry(
+    tmp_path,
+    monkeypatch,
+):
+    assert not issubclass(ExportCancelled, ExportProblem)
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    normal = export_result(
+        result,
+        tmp_path / "normal",
+        cache_home=tmp_path / "normal-cache",
+    )
+    cancel = Event()
+    original_render = export_module._render_pdf_image
+    original_close = export_module._close_pdf_sources
+    rendered = []
+    closed_sources = []
+
+    def cancel_after_first(reference, source_documents, opened_sources):
+        image = original_render(reference, source_documents, opened_sources)
+        rendered.append(reference)
+        if len(rendered) == 1:
+            cancel.set()
+        return image
+
+    def track_closed_sources(opened_sources):
+        original_close(opened_sources)
+        closed_sources.append(tuple(opened_sources))
+
+    monkeypatch.setattr(export_module, "_render_pdf_image", cancel_after_first)
+    monkeypatch.setattr(export_module, "_close_pdf_sources", track_closed_sources)
+    cancelled_dir = tmp_path / "cancelled"
+
+    with pytest.raises(ExportCancelled):
+        export_result(
+            result,
+            cancelled_dir,
+            cache_home=tmp_path / "cancel-cache",
+            cancel=cancel,
+        )
+
+    assert len(rendered) == 1
+    assert len(closed_sources) == 1
+    assert len(closed_sources[0]) == 1
+    assert list(cancelled_dir.iterdir()) == []
+    assert not list(cancelled_dir.glob(".interact-export-*"))
+
+    monkeypatch.setattr(export_module, "_render_pdf_image", original_render)
+    retried = export_result(
+        result,
+        tmp_path / "retried",
+        cache_home=tmp_path / "retry-cache",
+    )
+
+    assert [path.name for path in retried] == [path.name for path in normal]
+    assert [path.read_bytes() for path in retried] == [
+        path.read_bytes() for path in normal
+    ]
+
+
+def test_export_checks_cancellation_before_cached_image(tmp_path):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    cache_home = tmp_path / "cache"
+    export_result(result, tmp_path / "warm", cache_home=cache_home)
+    cancel = Event()
+    cancel.set()
+    cancelled_dir = tmp_path / "cancelled"
+
+    with pytest.raises(ExportCancelled):
+        export_result(
+            result,
+            cancelled_dir,
+            cache_home=cache_home,
+            cancel=cancel,
+        )
+
+    assert list(cancelled_dir.iterdir()) == []
+    assert not list(cancelled_dir.glob(".interact-export-*"))
+
+
+def test_export_checks_cancellation_before_commit(tmp_path, monkeypatch):
+    create_image_pdf(tmp_path / "source.pdf", with_text=False)
+    recipe = create_recipe(
+        tmp_path / "recipe.interact",
+        include_text=False,
+    )
+    result = run_graph(load_graph(recipe), recipe)
+    cancel = Event()
+    original_render = export_module._render_pdf_image
+    rendered = 0
+
+    def cancel_after_last_image(reference, source_documents, opened_sources):
+        nonlocal rendered
+        image = original_render(reference, source_documents, opened_sources)
+        rendered += 1
+        if rendered == 4:
+            cancel.set()
+        return image
+
+    monkeypatch.setattr(
+        export_module,
+        "_render_pdf_image",
+        cancel_after_last_image,
+    )
+    cancelled_dir = tmp_path / "cancelled"
+
+    with pytest.raises(ExportCancelled):
+        export_result(result, cancelled_dir, cancel=cancel)
+
+    assert rendered == 4
+    assert list(cancelled_dir.iterdir()) == []
+    assert not list(cancelled_dir.glob(".interact-export-*"))
 
 
 def test_parallel_worker_failure_returns_six_and_removes_staging(

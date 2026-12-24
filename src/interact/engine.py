@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 from typing import Any
 
@@ -244,8 +245,9 @@ def run_graph(
     registry: Mapping[str, NodeType] = DEFAULT_REGISTRY,
     library_home: str | Path | None = None,
     on_event: Callable[[dict[str, str]], None] | None = None,
+    cancel: Event | None = None,
 ) -> dict[str, Any]:
-    """Validate and execute a graph, returning viewer text, warnings, and timings."""
+    """Validate and run a graph, returning outputs and optional progress events."""
     errors = validate_graph(graph, registry)
     if errors:
         raise InvalidGraphError(errors)
@@ -267,8 +269,22 @@ def run_graph(
     failures: list[dict[str, str]] = []
     source_documents: dict[str, dict[str, Any]] = {}
     recipe_dir = Path(recipe_path).resolve().parent
+    execution_order = _execution_order(graph)
+    cancelled = False
 
-    for node_id in _execution_order(graph):
+    for index, node_id in enumerate(execution_order):
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            if on_event is not None:
+                for cancelled_node_id in execution_order[index:]:
+                    on_event(
+                        {
+                            "type": "node_cancelled",
+                            "node_id": cancelled_node_id,
+                        }
+                    )
+            break
+
         node = nodes[node_id]
         node_type = node_types[node_id]
         dependencies = [
@@ -374,4 +390,5 @@ def run_graph(
         "warnings": warnings,
         "timings_ms": timings,
         "node_outputs": outputs,
+        "cancelled": cancelled,
     }

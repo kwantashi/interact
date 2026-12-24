@@ -37,11 +37,17 @@ on the calling thread with one of these event shapes:
 {"type": "node_finished", "node_id": str}
 {"type": "node_failed", "node_id": str, "kind": str, "message": str}
 {"type": "node_skipped", "node_id": str}
+{"type": "node_cancelled", "node_id": str}
 ```
 
 Exceptions raised by the callback propagate. The result's `node_outputs` maps
-successful node IDs to output-port names and values; failed and skipped nodes
-are omitted, and successful nodes without output ports have `{}`.
+successful node IDs to output-port names and values; failed, skipped, and
+cancelled nodes are omitted, and successful nodes without output ports have
+`{}`.
+
+Pass a `threading.Event` as `cancel` to stop before the next node starts. A
+running node finishes; remaining nodes emit `node_cancelled`. The result's
+`cancelled` is true only when cancellation prevented a node from running.
 
 The output values have these shapes:
 
@@ -59,6 +65,12 @@ The output values have these shapes:
 
 `extract_text` and `merge` produce `Text`; `viewer` and `gallery` have no
 output ports.
+
+`export_result` also accepts a `threading.Event` as `cancel`. It checks before
+each image and immediately before commit. Cancellation raises
+`ExportCancelled`, leaves staged output uncommitted, and waits for submitted
+image workers to finish. Export does not emit progress events or produce
+thumbnails.
 
 Recipes may include optional node-editor layout metadata without changing
 `format_version`:

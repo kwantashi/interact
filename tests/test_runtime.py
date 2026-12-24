@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from threading import get_ident
+from threading import Event, get_ident
 
 import pypdfium2
 import pytest
@@ -202,12 +202,15 @@ def test_run_graph_reports_events_and_outputs_on_calling_thread(tmp_path):
     result_without_callback = run_graph(graph, recipe)
     events = []
     callback_threads = []
+    cancel = Event()
 
     def on_event(event):
         events.append(event)
         callback_threads.append(get_ident())
+        if event == {"type": "node_finished", "node_id": "viewer"}:
+            cancel.set()
 
-    result = run_graph(graph, recipe, on_event=on_event)
+    result = run_graph(graph, recipe, on_event=on_event, cancel=cancel)
 
     assert events == [
         {"type": "node_started", "node_id": "source"},
@@ -221,8 +224,52 @@ def test_run_graph_reports_events_and_outputs_on_calling_thread(tmp_path):
     assert result["node_outputs"]["source"]["document"]["sha256"]
     assert result["node_outputs"]["extract"] == {"text": "event output"}
     assert result["node_outputs"]["viewer"] == {}
+    assert result["cancelled"] is False
     assert result_without_callback["node_outputs"] == result["node_outputs"]
     assert result_without_callback["viewer_texts"] == result["viewer_texts"]
+
+
+def test_run_graph_cancelled_before_start_reports_every_node(tmp_path):
+    create_pdf(tmp_path / "source.pdf", ["cancel before start"])
+    recipe = create_recipe(tmp_path / "recipe.interact")
+    graph = load_graph(recipe)
+    cancel = Event()
+    cancel.set()
+    events = []
+
+    result = run_graph(graph, recipe, on_event=events.append, cancel=cancel)
+
+    assert events == [
+        {"type": "node_cancelled", "node_id": "source"},
+        {"type": "node_cancelled", "node_id": "extract"},
+        {"type": "node_cancelled", "node_id": "viewer"},
+    ]
+    assert result["cancelled"] is True
+    assert result["node_outputs"] == {}
+
+
+def test_run_graph_cancellation_from_event_skips_remaining_nodes(tmp_path):
+    create_pdf(tmp_path / "source.pdf", ["cancel after source"])
+    recipe = create_recipe(tmp_path / "recipe.interact")
+    graph = load_graph(recipe)
+    cancel = Event()
+    events = []
+
+    def on_event(event):
+        events.append(event)
+        if event == {"type": "node_finished", "node_id": "source"}:
+            cancel.set()
+
+    result = run_graph(graph, recipe, on_event=on_event, cancel=cancel)
+
+    assert events == [
+        {"type": "node_started", "node_id": "source"},
+        {"type": "node_finished", "node_id": "source"},
+        {"type": "node_cancelled", "node_id": "extract"},
+        {"type": "node_cancelled", "node_id": "viewer"},
+    ]
+    assert result["cancelled"] is True
+    assert set(result["node_outputs"]) == {"source"}
 
 
 def test_run_graph_reports_failure_skip_and_continues_independent_branch(tmp_path):

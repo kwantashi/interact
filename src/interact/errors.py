@@ -19,6 +19,10 @@ class ExportProblem(Exception):
     """Requested output files could not be written safely."""
 
 
+class ExportCancelled(Exception):
+    """Image export was cancelled before its staged files were committed."""
+
+
 class NoTextLayer(Exception):
     """The PDF contains no extractable text on any page."""
 

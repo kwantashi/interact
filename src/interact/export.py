@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import tempfile
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from threading import Event
 from typing import Any
 
 from . import cache
-from .errors import ExportProblem
+from .errors import ExportCancelled, ExportProblem
 from .pdf_images import container_matrix, page_images, transform_bounds
 
 
@@ -187,22 +188,9 @@ def _export_pdf_images(
     source_documents: dict[str, dict[str, Any]],
     opened_sources: dict[str, dict[str, Any]],
     cache_home: str | Path | None,
+    cancel: Event | None,
 ) -> None:
     if not image_jobs:
-        return
-
-    uncached_jobs = []
-    for reference, destination, cache_key in image_jobs:
-        cached_image = (
-            cache.read(cache_home, "png", cache_key)
-            if cache_key is not None
-            else None
-        )
-        if cached_image is None:
-            uncached_jobs.append((reference, destination, cache_key))
-        else:
-            destination.write_bytes(cached_image)
-    if not uncached_jobs:
         return
 
     worker_count = min(4, os.cpu_count() or 1)
@@ -210,7 +198,19 @@ def _export_pdf_images(
     pending: dict[Future[None], Path] = {}
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         try:
-            for reference, destination, cache_key in uncached_jobs:
+            for reference, destination, cache_key in image_jobs:
+                if cancel is not None and cancel.is_set():
+                    raise ExportCancelled()
+
+                cached_image = (
+                    cache.read(cache_home, "png", cache_key)
+                    if cache_key is not None
+                    else None
+                )
+                if cached_image is not None:
+                    destination.write_bytes(cached_image)
+                    continue
+
                 if len(pending) >= pending_limit:
                     completed, _ = wait(
                         pending,
@@ -220,6 +220,8 @@ def _export_pdf_images(
                         pending.pop(future)
                         _check_image_worker(future)
 
+                if cancel is not None and cancel.is_set():
+                    raise ExportCancelled()
                 image = _render_pdf_image(
                     reference,
                     source_documents,
@@ -241,6 +243,8 @@ def _export_pdf_images(
             for future, _ in list(pending.items()):
                 _check_image_worker(future)
                 pending.pop(future)
+        except ExportCancelled:
+            raise
         except BaseException:
             for future in pending:
                 future.cancel()
@@ -269,8 +273,9 @@ def export_result(
     result: dict[str, Any],
     out_dir: str | Path,
     cache_home: str | Path | None = None,
+    cancel: Event | None = None,
 ) -> list[Path]:
-    """Stage outputs and commit them without overwriting existing files."""
+    """Stage and commit outputs, or cancel before committing any files."""
     directory = Path(out_dir).expanduser()
     try:
         if directory.exists() and not directory.is_dir():
@@ -313,10 +318,14 @@ def export_result(
                     result["source_documents"],
                     opened_sources,
                     cache_home,
+                    cancel,
                 )
             finally:
                 if opened_sources:
                     _close_pdf_sources(opened_sources)
+
+            if cancel is not None and cancel.is_set():
+                raise ExportCancelled()
 
             try:
                 for staged_file, target in staged_files:
