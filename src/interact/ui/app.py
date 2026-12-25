@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import queue
 import threading
 from dataclasses import dataclass, field
@@ -193,6 +194,40 @@ def _with_interact_suffix(path: Path) -> Path:
     return path if path.suffix.lower() == ".interact" else path.with_suffix(".interact")
 
 
+def _recipe_folders_differ(first: Path, second: Path) -> bool:
+    first_folder = os.path.normcase(os.path.dirname(os.path.abspath(first)))
+    second_folder = os.path.normcase(os.path.dirname(os.path.abspath(second)))
+    return first_folder != second_folder
+
+
+def _make_pdf_source_paths_absolute(graph: adapter.Graph, old_path: Path) -> None:
+    old_folder = os.path.dirname(os.path.abspath(old_path))
+    for node in graph.nodes:
+        if node.type_name != "pdf_source" or not isinstance(node.params, dict):
+            continue
+        path = node.params.get("path")
+        if isinstance(path, str) and path and not os.path.isabs(path):
+            node.params["path"] = os.path.abspath(os.path.join(old_folder, path))
+
+
+def _save_to_path(state: AppState, path: Path) -> None:
+    old_path = state.current_path
+    rebase_paths = old_path is not None and _recipe_folders_differ(old_path, path)
+    graph_to_save = copy.deepcopy(state.canvas.graph)
+    if old_path is not None and rebase_paths:
+        _make_pdf_source_paths_absolute(graph_to_save, old_path)
+
+    adapter.save_file(graph_to_save, path)
+
+    if old_path is not None and rebase_paths:
+        _make_pdf_source_paths_absolute(state.canvas.graph, old_path)
+        for entry in (*state.undo_stack, *state.redo_stack):
+            _make_pdf_source_paths_absolute(entry.before, old_path)
+            _make_pdf_source_paths_absolute(entry.after, old_path)
+    state.current_path = path
+    state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
+
+
 def _ensure_editor(state: AppState) -> None:
     if state.canvas.editor is not None:
         return
@@ -211,11 +246,10 @@ def _save(state: AppState, save_as: bool = False) -> None:
         )
         return
     try:
-        adapter.save_file(state.canvas.graph, state.current_path)
+        _save_to_path(state, state.current_path)
     except ValueError as error:
         state.error_message = str(error)
         return
-    state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
 
 
 def _continue_pending_action(state: AppState) -> None:
@@ -396,12 +430,10 @@ def _poll_dialogs(state: AppState) -> None:
         if path:
             path = str(_with_interact_suffix(Path(path)))
             try:
-                adapter.save_file(state.canvas.graph, path)
+                _save_to_path(state, Path(path))
             except ValueError as error:
                 state.error_message = str(error)
             else:
-                state.current_path = Path(path)
-                state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
                 if state.pending_action:
                     _continue_pending_action(state)
         else:

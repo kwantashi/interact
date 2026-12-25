@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import copy
 import json
-import math
+import os
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
+
+from interact.format import graph_from_data, graph_to_data, save_graph as save_engine_graph
+from interact.model import Graph as EngineGraph, PortSpec as EnginePortSpec
+from interact.registry import DEFAULT_REGISTRY
+from interact.validate import validate_graph
 
 
 @dataclass(frozen=True)
@@ -37,16 +43,32 @@ class ImageData:
     name: str
 
 
+NODE_CATEGORIES = {
+    "pdf_source": "Source",
+    "library_source": "Source",
+    "extract_text": "Extract",
+    "extract_images": "Extract",
+    "viewer": "Inspect",
+    "gallery": "Inspect",
+    "pick": "Organize",
+    "group": "Organize",
+    "merge": "Combine",
+}
+
+
+def _ui_port(port: EnginePortSpec) -> PortSpec:
+    data_type = f"{port.data_type} (list)" if port.cardinality == "list" else port.data_type
+    return PortSpec(port.name, data_type, accepts_many=port.accepts == "many")
+
+
 NODE_TYPES: dict[str, NodeSpec] = {
-    "pdf_source": NodeSpec("pdf_source", "Source", (), (PortSpec("document", "Document"),)),
-    "library_source": NodeSpec("library_source", "Source", (), (PortSpec("document", "Document"),)),
-    "extract_text": NodeSpec("extract_text", "Extract", (PortSpec("document", "Document"),), (PortSpec("text", "Text"),)),
-    "extract_images": NodeSpec("extract_images", "Extract", (PortSpec("document", "Document"),), (PortSpec("images", "Image (list)"),)),
-    "viewer": NodeSpec("viewer", "Inspect", (PortSpec("content", "Text"),), ()),
-    "gallery": NodeSpec("gallery", "Inspect", (PortSpec("images", "Image (list)"),), ()),
-    "pick": NodeSpec("pick", "Organize", (PortSpec("images", "Image (list)"),), (PortSpec("images", "Image (list)"),)),
-    "group": NodeSpec("group", "Organize", (PortSpec("images", "Image (list)"),), (PortSpec("document", "Document"),)),
-    "merge": NodeSpec("merge", "Combine", (PortSpec("texts", "Text", accepts_many=True),), (PortSpec("text", "Text"),)),
+    type_id: NodeSpec(
+        type_id,
+        NODE_CATEGORIES[type_id],
+        tuple(_ui_port(port) for port in node_type.inputs),
+        tuple(_ui_port(port) for port in node_type.outputs),
+    )
+    for type_id, node_type in DEFAULT_REGISTRY.items()
 }
 
 FAKE_TEXT = (
@@ -316,160 +338,43 @@ def validate_group_order(order: Any, incoming_count: int | None) -> str | None:
     return None
 
 
-def _validate_params(type_name: str, params: Any, node_id: str) -> dict[str, Any]:
-    if not isinstance(params, dict):
-        raise ValueError(f"Node {node_id!r}: params must be an object.")
-
-    allowed_params = {
-        "pdf_source": {"path", "sha256"},
-        "library_source": {"entry_id", "sha256"},
-        "pick": {"items"},
-        "group": {"order"},
-        "merge": {"separator"},
-    }.get(type_name, set())
-    unknown_params = params.keys() - allowed_params
-    if unknown_params:
-        raise ValueError(f"Node {node_id!r}: unknown {type_name} params: {', '.join(sorted(unknown_params))}.")
-
-    if type_name == "pdf_source":
-        if not isinstance(params.get("path"), str):
-            raise ValueError(f"Node {node_id!r}: pdf_source params.path must be a string.")
-        if "sha256" not in params:
-            raise ValueError(f"Node {node_id!r}: pdf_source params.sha256 is required.")
-        if params.get("sha256") is not None and not isinstance(params.get("sha256"), str):
-            raise ValueError(f"Node {node_id!r}: pdf_source params.sha256 must be a string or null.")
-    elif type_name == "library_source":
-        if not isinstance(params.get("entry_id"), str) or not isinstance(params.get("sha256"), str):
-            raise ValueError(f"Node {node_id!r}: library_source requires string entry_id and sha256 params.")
-    elif type_name == "pick":
-        items = params.get("items")
-        if (
-            not isinstance(items, list)
-            or not items
-            or any(type(index) is not int or index < 1 for index in items)
-            or len(set(items)) != len(items)
-        ):
-            raise ValueError(f"Node {node_id!r}: pick params.items must be a non-empty list of unique 1-based indexes.")
-    elif type_name == "group":
-        if "order" in params:
-            order = params["order"]
-            if (
-                not isinstance(order, list)
-                or not order
-                or any(type(index) is not int or index < 1 for index in order)
-                or len(set(order)) != len(order)
-            ):
-                raise ValueError(f"Node {node_id!r}: group params.order must be a non-empty list of unique 1-based indexes.")
-    elif type_name == "merge":
-        separator = params.get("separator", "\n\n")
-        if not isinstance(separator, str):
-            raise ValueError(f"Node {node_id!r}: merge params.separator must be a string.")
-    return params
-
-
 def graph_from_document(document: Any) -> Graph:
-    if not isinstance(document, dict):
-        raise ValueError("Interact document must be a JSON object.")
-    _validate_keys(document, {"format_version", "nodes", "links"}, {"ui"}, "Interact document")
-    if type(document.get("format_version")) is not int or document.get("format_version") != 1:
-        raise ValueError(f"Unsupported Interact format_version: {document.get('format_version')!r}.")
-    node_records = document.get("nodes")
-    link_records = document.get("links")
-    if not isinstance(node_records, list) or not isinstance(link_records, list):
-        raise ValueError("Interact document requires nodes and links arrays.")
+    engine_graph = graph_from_data(document)
+    errors = validate_graph(engine_graph, allow_unconnected=True)
+    if errors:
+        raise ValueError("\n".join(errors))
 
-    ui_nodes: dict[str, Any] = {}
-    if "ui" in document:
-        ui = document["ui"]
-        if not isinstance(ui, dict):
-            raise ValueError("ui must be an object when provided.")
-        _validate_keys(ui, {"nodes"}, set(), "ui")
-        if not isinstance(ui["nodes"], dict):
-            raise ValueError("ui.nodes must be an object when ui is provided.")
-        ui_nodes = ui["nodes"]
-        for position_id, position_record in ui_nodes.items():
-            if not isinstance(position_record, dict):
-                raise ValueError(f"ui.nodes[{position_id!r}] must be an object.")
-            _validate_keys(position_record, {"pos"}, set(), f"ui.nodes[{position_id!r}]")
-            raw_position = position_record["pos"]
-            if (
-                not isinstance(raw_position, list)
-                or len(raw_position) != 2
-                or any(type(value) not in (int, float) or not math.isfinite(value) for value in raw_position)
-            ):
-                raise ValueError(f"ui.nodes[{position_id!r}].pos must be two finite numbers.")
+    for node in engine_graph.nodes:
+        if node.type == "group" and node.params.get("order") == []:
+            raise ValueError(
+                f"node '{node.id}': group params.order must be a non-empty list of unique 1-based indexes"
+            )
 
     graph = Graph()
     nodes_by_file_id: dict[str, Node] = {}
-    for index, record in enumerate(node_records):
-        if not isinstance(record, dict):
-            raise ValueError(f"Node at index {index} must be an object.")
-        _validate_keys(
-            record,
-            {"id", "type", "type_version", "name", "params"},
-            set(),
-            f"Node at index {index}",
-        )
-        file_id = record.get("id")
-        type_name = record.get("type")
-        version = record.get("type_version")
-        name = record.get("name")
-        if not isinstance(file_id, str) or not file_id:
-            raise ValueError(f"Node at index {index} requires a non-empty string id.")
-        if file_id in nodes_by_file_id:
-            raise ValueError(f"Duplicate node id {file_id!r}.")
-        if not isinstance(type_name, str) or type_name not in NODE_TYPES:
-            raise ValueError(f"Unknown node type {type_name!r}.")
-        if version != 1 or type(version) is not int:
-            raise ValueError(f"Node {file_id!r} has unsupported type_version {version!r}.")
-        if not isinstance(name, str):
-            raise ValueError(f"Node {file_id!r}: name must be a string.")
-        params = _validate_params(type_name, record.get("params"), file_id)
-
+    ui_nodes = engine_graph.ui.get("nodes", {}) if isinstance(engine_graph.ui, dict) else {}
+    for index, engine_node in enumerate(engine_graph.nodes):
         position = (60.0 + index * 360.0, 80.0)
-        if file_id in ui_nodes:
-            raw_position = ui_nodes[file_id]["pos"]
+        if engine_node.id in ui_nodes:
+            raw_position = ui_nodes[engine_node.id]["pos"]
             position = (float(raw_position[0]), float(raw_position[1]))
-        node = graph.add_node(type_name, position, file_id=file_id, name=name, params=params)
-        nodes_by_file_id[file_id] = node
+        node = graph.add_node(
+            engine_node.type,
+            position,
+            file_id=engine_node.id,
+            name=engine_node.name,
+            params=engine_node.params,
+        )
+        nodes_by_file_id[engine_node.id] = node
 
-    for index, record in enumerate(link_records):
-        if not isinstance(record, dict):
-            raise ValueError(f"Link at index {index} must be an object.")
-        _validate_keys(record, {"from", "to"}, set(), f"Link at index {index}")
-        try:
-            source_record = record["from"]
-            target_record = record["to"]
-            if not isinstance(source_record, dict) or not isinstance(target_record, dict):
-                raise TypeError("link endpoints must be objects")
-            _validate_keys(source_record, {"node", "port"}, set(), f"Link at index {index} from")
-            _validate_keys(target_record, {"node", "port"}, set(), f"Link at index {index} to")
-            if any(not isinstance(source_record[key], str) for key in ("node", "port")):
-                raise TypeError("link source node and port must be strings")
-            if any(not isinstance(target_record[key], str) for key in ("node", "port")):
-                raise TypeError("link target node and port must be strings")
-            source_node = nodes_by_file_id[source_record["node"]]
-            target_node = nodes_by_file_id[target_record["node"]]
-            source_port = next(port for port in source_node.outputs if port.name == source_record["port"])
-            target_port = next(port for port in target_node.inputs if port.name == target_record["port"])
-        except (KeyError, TypeError, StopIteration) as error:
-            raise ValueError(f"Link at index {index} references an unknown node or port.") from error
-        try:
-            graph.connect(source_port, target_port)
-        except ValueError as error:
-            raise ValueError(f"Link at index {index}: {error}") from error
+    for engine_link in engine_graph.links:
+        source_node = nodes_by_file_id[engine_link.source.node]
+        target_node = nodes_by_file_id[engine_link.target.node]
+        source_port = next(port for port in source_node.outputs if port.name == engine_link.source.port)
+        target_port = next(port for port in target_node.inputs if port.name == engine_link.target.port)
+        graph.connect(source_port, target_port)
+
     return graph
-
-
-def _validate_keys(
-    record: dict[str, Any], required: set[str], optional: set[str], label: str
-) -> None:
-    missing = required - record.keys()
-    if missing:
-        raise ValueError(f"{label} is missing required keys: {', '.join(sorted(missing))}.")
-    unknown = record.keys() - required - optional
-    if unknown:
-        raise ValueError(f"{label} has unknown keys: {', '.join(sorted(unknown))}.")
 
 
 def graph_to_document(graph: Graph) -> dict[str, Any]:
@@ -509,12 +414,19 @@ def graph_to_document(graph: Graph) -> dict[str, Any]:
             }
         },
     }
-    graph_from_document(document)
     return document
 
 
 def graph_snapshot(graph: Graph) -> str:
-    return dumps(graph)
+    return json.dumps(graph_to_document(graph), indent=2, ensure_ascii=False)
+
+
+def _engine_graph(graph: Graph) -> EngineGraph:
+    engine_graph = graph_from_data(graph_to_document(graph))
+    errors = validate_graph(engine_graph, allow_unconnected=True)
+    if errors:
+        raise ValueError("\n".join(errors))
+    return engine_graph
 
 
 def loads(text: str) -> Graph:
@@ -526,7 +438,7 @@ def loads(text: str) -> Graph:
 
 
 def dumps(graph: Graph) -> str:
-    return json.dumps(graph_to_document(graph), indent=2, ensure_ascii=False)
+    return json.dumps(graph_to_data(_engine_graph(graph)), indent=2, ensure_ascii=False)
 
 
 def load_file(path: str | Path) -> Graph:
@@ -538,10 +450,23 @@ def load_file(path: str | Path) -> Graph:
 
 
 def save_file(graph: Graph, path: str | Path) -> None:
+    temporary_path: str | None = None
     try:
-        Path(path).write_text(dumps(graph), encoding="utf-8")
+        engine_graph = _engine_graph(graph)
+        target = Path(path)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=target.parent,
+        )
+        os.close(descriptor)
+        save_engine_graph(engine_graph, temporary_path)
+        os.replace(temporary_path, target)
     except OSError as error:
         raise ValueError(f"Could not write {path}: {error}") from error
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
 
 def initial_graph() -> Graph:

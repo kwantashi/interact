@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -42,6 +43,11 @@ def test_merge_input_accepts_multiple_links():
     merge = graph.add_node("merge", (1.0, 0.0))
     graph.connect(first.outputs[0], merge.inputs[0])
     assert can_connect(second.outputs[0], merge.inputs[0], graph.links)
+
+
+def test_list_port_types_are_derived_for_ui_display():
+    assert adapter.NODE_TYPES["extract_images"].outputs[0].data_type == "Image (list)"
+    assert adapter.NODE_TYPES["gallery"].inputs[0].data_type == "Image (list)"
 
 
 def test_direction_is_checked_by_plain_rule():
@@ -94,7 +100,7 @@ def test_unknown_node_type_is_reported():
         "nodes": [{"id": "x", "type": "unknown", "type_version": 1, "name": "X", "params": {}}],
         "links": [],
     }
-    with pytest.raises(ValueError, match="Unknown node type"):
+    with pytest.raises(ValueError, match="unknown type"):
         loads(json.dumps(document))
 
 
@@ -127,13 +133,13 @@ def test_format_version_must_be_integer_one():
 @pytest.mark.parametrize(
     ("location", "record", "error"),
     [
-        ("top", {"extra": True}, "unknown keys"),
-        ("node", {"extra": True}, "unknown keys"),
-        ("params", {"pdf_source": {"path": "x.pdf", "sha256": None, "extra": 1}}, "unknown pdf_source params"),
-        ("position", {"pos": [0, 1], "zoom": 2}, "unknown keys"),
-        ("ui", {"extra": True}, "unknown keys"),
-        ("link", {"from": {"node": "a", "port": "document"}, "to": {"node": "b", "port": "document"}, "extra": 1}, "unknown keys"),
-        ("endpoint", {"node": "a", "port": "document", "extra": 1}, "unknown keys"),
+        ("top", {"extra": True}, "unknown key"),
+        ("node", {"extra": True}, "unknown key"),
+        ("params", {"pdf_source": {"path": "x.pdf", "sha256": None, "extra": 1}}, "unknown param"),
+        ("position", {"pos": [0, 1], "zoom": 2}, "unknown key"),
+        ("ui", {"extra": True}, "unknown key"),
+        ("link", {"from": {"node": "a", "port": "document"}, "to": {"node": "b", "port": "document"}, "extra": 1}, "unknown key"),
+        ("endpoint", {"node": "a", "port": "document", "extra": 1}, "unknown key"),
     ],
 )
 def test_unknown_schema_keys_are_rejected(location, record, error):
@@ -201,7 +207,7 @@ def test_names_may_be_empty_or_repeated_and_ids_must_be_unique():
     }
     assert [node.name for node in loads(json.dumps(document)).nodes] == ["", ""]
     document["nodes"][1]["id"] = "a"
-    with pytest.raises(ValueError, match="Duplicate node id"):
+    with pytest.raises(ValueError, match="duplicate id"):
         loads(json.dumps(document))
 
 
@@ -239,7 +245,7 @@ def test_pick_group_example_params_are_preserved():
     ],
 )
 def test_required_params_are_enforced(record):
-    with pytest.raises(ValueError, match="params"):
+    with pytest.raises(ValueError, match="param"):
         loads(json.dumps({"format_version": 1, "nodes": [record], "links": []}))
 
 
@@ -250,7 +256,7 @@ def test_pick_items_must_be_nonempty_unique_positive_integers(items):
         "nodes": [{"id": "pick", "type": "pick", "type_version": 1, "name": "", "params": {"items": items}}],
         "links": [],
     }
-    with pytest.raises(ValueError, match="unique 1-based indexes"):
+    with pytest.raises(ValueError, match="1-based integers"):
         loads(json.dumps(document))
 
 
@@ -288,7 +294,55 @@ def test_saving_unknown_params_is_rejected():
     graph = Graph()
     node = graph.add_node("viewer", (0.0, 0.0))
     node.params["unexpected"] = True
-    with pytest.raises(ValueError, match="unknown viewer params"):
+    with pytest.raises(ValueError, match="unknown param"):
+        dumps(graph)
+
+
+def test_unfinished_graph_saves_and_reloads(tmp_path):
+    graph = Graph.empty()
+    graph.add_node("extract_text", (15.0, 35.0))
+    path = tmp_path / "unfinished.interact"
+
+    save_file(graph, path)
+
+    assert load_file(path).to_document() == graph.to_document()
+
+
+def test_failed_save_does_not_replace_existing_file(tmp_path, monkeypatch):
+    graph = Graph.empty()
+    graph.add_node("pdf_source", (0.0, 0.0))
+    path = tmp_path / "existing.interact"
+    path.write_text("original contents", encoding="utf-8")
+
+    def fail_after_partial_write(_graph, temporary_path):
+        Path(temporary_path).write_text("partial contents", encoding="utf-8")
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(adapter, "save_engine_graph", fail_after_partial_write)
+    with pytest.raises(ValueError, match="Could not write"):
+        save_file(graph, path)
+
+    assert path.read_text(encoding="utf-8") == "original contents"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_pick_group_example_round_trip_preserves_link_order_and_positions():
+    example = Path(__file__).parents[2] / "examples" / "pick_group.interact"
+    graph = load_file(example)
+    original = graph.to_document()
+
+    restored = loads(dumps(graph))
+
+    assert restored.to_document()["links"] == original["links"]
+    assert restored.to_document()["ui"] == original["ui"]
+
+
+def test_graph_snapshot_does_not_validate_but_dumps_does():
+    graph = Graph.empty()
+    graph.add_node("pick", (0.0, 0.0), params={"items": [1, 1]})
+
+    adapter.graph_snapshot(graph)
+    with pytest.raises(ValueError, match="1-based integers"):
         dumps(graph)
 
 

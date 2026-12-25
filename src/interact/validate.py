@@ -134,6 +134,7 @@ def _check_cycle(adjacency: dict[str, set[str]]) -> list[str] | None:
 def validate_graph(
     graph: Graph,
     registry: Mapping[str, NodeType] = DEFAULT_REGISTRY,
+    allow_unconnected: bool = False,
 ) -> list[str]:
     """Return all validation errors for a graph using the supplied registry."""
     errors = list(graph.format_errors)
@@ -298,6 +299,8 @@ def validate_graph(
         for port in node_type.inputs:
             count = incoming[(node_id, port.name)]
             if count == 0:
+                if allow_unconnected:
+                    continue
                 if port.accepts == "many":
                     errors.append(
                         f"node '{node_id}': input port '{port.name}' requires at least one link"

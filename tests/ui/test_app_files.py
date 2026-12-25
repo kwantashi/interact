@@ -1,4 +1,6 @@
 import copy
+import json
+import os
 from pathlib import Path
 
 from imgui_bundle import imgui_node_editor as ed  # type: ignore[import-not-found]
@@ -24,6 +26,110 @@ def test_invalid_open_leaves_current_graph_untouched(tmp_path):
 def test_save_as_path_uses_interact_extension():
     assert app._with_interact_suffix(Path("archive")) == Path("archive.interact")
     assert app._with_interact_suffix(Path("archive.INTERACT")) == Path("archive.INTERACT")
+
+
+def test_save_as_makes_relative_pdf_paths_absolute_and_updates_history(tmp_path):
+    old_folder = tmp_path / "old"
+    new_folder = tmp_path / "new"
+    old_folder.mkdir()
+    new_folder.mkdir()
+    old_path = old_folder / "recipe.interact"
+    target = new_folder / "copy"
+    state = app.AppState()
+    graph = adapter.Graph.empty()
+    source = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        params={"path": "docs/source.pdf", "sha256": None},
+    )
+    empty_source = graph.add_node(
+        "pdf_source",
+        (1.0, 0.0),
+        params={"path": "", "sha256": None},
+    )
+    state.canvas.graph = graph
+    before = copy.deepcopy(graph)
+    source.params["path"] = "docs/edited.pdf"
+    history_entry = app.GraphHistoryEntry(before, copy.deepcopy(graph))
+    state.undo_stack.append(history_entry)
+    state.redo_stack.append(copy.deepcopy(history_entry))
+    state.current_path = old_path
+
+    class SaveDialog:
+        def ready(self):
+            return True
+
+        def result(self):
+            return str(target)
+
+    state.save_dialog = SaveDialog()
+    app._poll_dialogs(state)
+
+    absolute_source = os.path.abspath(old_folder / "docs" / "source.pdf")
+    absolute_edited = os.path.abspath(old_folder / "docs" / "edited.pdf")
+    assert state.current_path == new_folder / "copy.interact"
+    assert source.params["path"] == absolute_edited
+    assert empty_source.params["path"] == ""
+    assert state.undo_stack[0].before.nodes[0].params["path"] == absolute_source
+    assert state.redo_stack[0].after.nodes[0].params["path"] == absolute_edited
+    saved = json.loads((new_folder / "copy.interact").read_text(encoding="utf-8"))
+    assert saved["nodes"][0]["params"]["path"] == absolute_edited
+
+    state.undo()
+    assert state.canvas.graph.nodes[0].params["path"] == absolute_source
+    state.redo()
+    assert state.canvas.graph.nodes[0].params["path"] == absolute_edited
+    assert state.canvas.stale_node_ids == set()
+
+
+def test_failed_save_as_leaves_graph_and_history_unchanged(tmp_path, monkeypatch):
+    old_folder = tmp_path / "old"
+    new_folder = tmp_path / "new"
+    old_folder.mkdir()
+    new_folder.mkdir()
+    old_path = old_folder / "recipe.interact"
+    state = app.AppState()
+    source = state.canvas.graph.add_node("pdf_source", (0.0, 0.0))
+    source.params["path"] = "source.pdf"
+    state.current_path = old_path
+    before_graph = copy.deepcopy(state.canvas.graph)
+    entry = app.GraphHistoryEntry(before_graph, copy.deepcopy(before_graph))
+    state.undo_stack.append(entry)
+    before_snapshot = state.saved_snapshot
+
+    class SaveDialog:
+        def ready(self):
+            return True
+
+        def result(self):
+            return str(new_folder / "copy.interact")
+
+    state.save_dialog = SaveDialog()
+
+    def fail_save(*_args):
+        raise ValueError("simulated save failure")
+
+    monkeypatch.setattr(adapter, "save_file", fail_save)
+    app._poll_dialogs(state)
+
+    assert state.canvas.graph.to_document() == before_graph.to_document()
+    assert state.undo_stack[0].before.to_document() == before_graph.to_document()
+    assert state.current_path == old_path
+    assert state.saved_snapshot == before_snapshot
+    assert state.error_message == "simulated save failure"
+
+
+def test_save_to_current_path_keeps_relative_paths(tmp_path):
+    path = tmp_path / "recipe.interact"
+    state = app.AppState()
+    source = state.canvas.graph.add_node("pdf_source", (0.0, 0.0))
+    source.params["path"] = "source.pdf"
+    state.current_path = path
+
+    app._save(state)
+
+    assert source.params["path"] == "source.pdf"
+    assert path.is_file()
 
 
 def test_opened_document_recreates_editor_and_renders(tmp_path: Path):
