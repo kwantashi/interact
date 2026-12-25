@@ -16,6 +16,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "reportlab>=4", "psutil>=5.9"]
+ui = ["imgui-bundle==1.93.101"]
+
+[project.scripts]
+interact-ui = "interact.ui.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

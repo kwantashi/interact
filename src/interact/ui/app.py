@@ -1,0 +1,778 @@
+"""Desktop window and main loop for Interact project files."""
+
+from __future__ import annotations
+
+import copy
+import queue
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from imgui_bundle import (
+    hello_imgui,  # type: ignore[import-not-found]
+    imgui,
+    imgui_node_editor as ed,  # type: ignore[import-not-found]
+    immapp,
+    portable_file_dialogs as pfd,  # type: ignore[import-not-found]
+    ImVec2,
+)
+
+from interact.ui import adapter, canvas, theme
+
+
+@dataclass
+class GraphHistoryEntry:
+    before: adapter.Graph
+    after: adapter.Graph
+    affected_node_ids: set[str] = field(default_factory=set)
+
+
+@dataclass
+class AppState:
+    canvas: canvas.CanvasState = field(default_factory=lambda: canvas.CanvasState(graph=adapter.Graph.empty()))
+    current_path: Path | None = None
+    saved_snapshot: str = ""
+    selected_node_id: int | None = None
+    selected_node_ids: set[int] = field(default_factory=set)
+    open_dialog: Any = None
+    save_dialog: Any = None
+    pdf_dialog: Any = None
+    pending_action: str = ""
+    show_unsaved_prompt: bool = False
+    error_message: str = ""
+    run_thread: threading.Thread | None = None
+    cancel_event: threading.Event | None = None
+    run_events: queue.Queue[tuple[str, Any]] = field(default_factory=queue.Queue)
+    run_active: bool = False
+    node_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    run_failures: list[dict[str, Any]] = field(default_factory=list)
+    run_message: str = ""
+    node_errors: dict[str, dict[str, str]] = field(default_factory=dict)
+    undo_stack: list[GraphHistoryEntry] = field(default_factory=list)
+    redo_stack: list[GraphHistoryEntry] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.saved_snapshot = adapter.graph_snapshot(self.canvas.graph)
+        self.canvas.on_semantic_change = lambda affected, removed, before: self.record_history(before, affected, removed)
+        self.canvas.on_position_change = lambda before: self.record_history(before, set())
+
+    def record_history(
+        self,
+        before: adapter.Graph,
+        affected_node_ids: set[str],
+        removed_node_ids: set[str] | None = None,
+    ) -> None:
+        after = copy.deepcopy(self.canvas.graph)
+        entry = GraphHistoryEntry(copy.deepcopy(before), after, affected_node_ids)
+        self.undo_stack.append(entry)
+        self.redo_stack.clear()
+        if len(self.undo_stack) > 100:
+            self.undo_stack.pop(0)
+        invalidate_results_from(self, affected_node_ids, removed_node_ids or set())
+
+    def restore_history(self, graph: adapter.Graph, affected_node_ids: set[str]) -> None:
+        current_ids = {node.file_id for node in self.canvas.graph.nodes}
+        target_ids = {node.file_id for node in graph.nodes}
+        removed_ids = current_ids - target_ids
+        if self.canvas.editor is not None:
+            if ed.get_current_editor() == self.canvas.editor:
+                ed.set_current_editor(None)
+            ed.destroy_editor(self.canvas.editor)
+        self.canvas.editor = None
+        self.canvas.graph = copy.deepcopy(graph)
+        self.canvas.placed_nodes.clear()
+        self.canvas.frame = 0
+        self.canvas.fit_on_frame = 2
+        self.selected_node_id = None
+        self.selected_node_ids.clear()
+        invalidate_results_from(self, affected_node_ids, removed_ids)
+
+    def undo(self) -> None:
+        if not self.undo_stack:
+            return
+        entry = self.undo_stack.pop()
+        current = copy.deepcopy(self.canvas.graph)
+        self.redo_stack.append(GraphHistoryEntry(current, entry.after, entry.affected_node_ids))
+        self.restore_history(entry.before, entry.affected_node_ids)
+
+    def redo(self) -> None:
+        if not self.redo_stack:
+            return
+        entry = self.redo_stack.pop()
+        current = copy.deepcopy(self.canvas.graph)
+        self.undo_stack.append(GraphHistoryEntry(current, entry.after, entry.affected_node_ids))
+        self.restore_history(entry.after, entry.affected_node_ids)
+
+    def reset_run_results(self) -> None:
+        self.node_outputs.clear()
+        self.run_failures.clear()
+        self.node_errors.clear()
+        self.canvas.node_states.clear()
+        self.canvas.node_outputs.clear()
+        self.canvas.node_errors.clear()
+        self.canvas.stale_node_ids.clear()
+        self.run_message = ""
+
+    @property
+    def worker_alive(self) -> bool:
+        return self.run_thread is not None and self.run_thread.is_alive()
+
+    @property
+    def dirty(self) -> bool:
+        return adapter.graph_snapshot(self.canvas.graph) != self.saved_snapshot
+
+
+def _toolbar(state: AppState) -> None:
+    imgui.push_style_color(imgui.Col_.child_bg, theme.COLORS["toolbar"])
+    imgui.begin_child("toolbar", ImVec2(0.0, theme.SIZES["toolbar_height"]), imgui.ChildFlags_.borders)
+    imgui.set_cursor_pos(ImVec2(18.0, 12.0))
+    imgui.text_colored(theme.COLORS["accent"], "INTERACT")
+    imgui.same_line(112.0)
+    imgui.text(state.current_path.name if state.current_path else "Untitled")
+    if state.dirty:
+        imgui.same_line()
+        imgui.text_colored(theme.COLORS["warning"], "*")
+
+    labels = (("New", "new"), ("Open", "open"), ("Save", "save"), ("Save As", "save_as"))
+    button_width = sum(imgui.calc_text_size(label).x + 24.0 for label, _ in labels) + 330.0
+    imgui.same_line(max(250.0, imgui.get_window_width() - button_width))
+    imgui.begin_disabled(state.run_active or state.worker_alive)
+    for index, (label, action) in enumerate(labels):
+        if index:
+            imgui.same_line()
+        if imgui.button(label):
+            _request_action(state, action)
+    imgui.end_disabled()
+    imgui.same_line()
+    if imgui.button("Fit graph"):
+        state.canvas.fit_on_frame = state.canvas.frame
+    imgui.begin_disabled(not state.node_outputs)
+    imgui.same_line()
+    if imgui.button("Collapse all"):
+        state.canvas.set_all_previews_collapsed(True)
+    imgui.same_line()
+    if imgui.button("Expand all"):
+        state.canvas.set_all_previews_collapsed(False)
+    imgui.end_disabled()
+    imgui.same_line()
+    if state.run_active or state.worker_alive:
+        imgui.begin_disabled(not adapter.supports_cancel())
+        if imgui.button("Cancel") and state.cancel_event is not None:
+            state.cancel_event.set()
+        imgui.end_disabled()
+    else:
+        if imgui.button("Run (F5)"):
+            _start_run(state)
+    imgui.end_child()
+    imgui.pop_style_color()
+
+
+def _replace_graph(state: AppState, graph: adapter.Graph, path: Path | None) -> None:
+    if state.canvas.editor is not None:
+        if ed.get_current_editor() == state.canvas.editor:
+            ed.set_current_editor(None)
+        ed.destroy_editor(state.canvas.editor)
+    state.canvas.editor = None
+    state.canvas.graph = graph
+    state.canvas.placed_nodes.clear()
+    state.canvas.frame = 0
+    state.canvas.fit_on_frame = 2
+    state.selected_node_id = None
+    state.selected_node_ids.clear()
+    state.undo_stack.clear()
+    state.redo_stack.clear()
+    state.current_path = path
+    state.saved_snapshot = adapter.graph_snapshot(graph)
+    state.error_message = ""
+    state.reset_run_results()
+    state.canvas.collapsed_node_ids.clear()
+
+
+def _with_interact_suffix(path: Path) -> Path:
+    return path if path.suffix.lower() == ".interact" else path.with_suffix(".interact")
+
+
+def _ensure_editor(state: AppState) -> None:
+    if state.canvas.editor is not None:
+        return
+    state.canvas.create_editor()
+    previous_editor = ed.get_current_editor()
+    ed.set_current_editor(state.canvas.editor)
+    theme.apply_node_editor_style()
+    ed.set_current_editor(previous_editor)
+
+
+def _save(state: AppState, save_as: bool = False) -> None:
+    if save_as or state.current_path is None:
+        default_path = str(state.current_path) if state.current_path else "Untitled.interact"
+        state.save_dialog = pfd.save_file(
+            "Save Interact file", default_path, ["Interact files", "*.interact"]
+        )
+        return
+    try:
+        adapter.save_file(state.canvas.graph, state.current_path)
+    except ValueError as error:
+        state.error_message = str(error)
+        return
+    state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
+
+
+def _continue_pending_action(state: AppState) -> None:
+    action = state.pending_action
+    state.pending_action = ""
+    if action == "new":
+        _replace_graph(state, adapter.Graph.empty(), None)
+    elif action == "open":
+        state.open_dialog = pfd.open_file(
+            "Open Interact file", filters=["Interact files", "*.interact"]
+        )
+    elif action == "save":
+        _save(state, save_as=state.current_path is None)
+    elif action == "save_as":
+        _save(state, save_as=True)
+    elif action == "close":
+        hello_imgui.get_runner_params().app_shall_exit = True
+
+
+def _start_run(state: AppState) -> None:
+    if state.run_active or state.worker_alive:
+        return
+    missing = adapter.missing_inputs(state.canvas.graph)
+    if missing:
+        state.run_message = "Connect required inputs: " + ", ".join(missing)
+        return
+
+    state.reset_run_results()
+    graph_snapshot = copy.deepcopy(state.canvas.graph)
+    cancel_event = threading.Event() if adapter.supports_cancel() else None
+    state.cancel_event = cancel_event
+    state.run_active = True
+    state.run_message = "Running stand-in samples..."
+
+    def worker() -> None:
+        def enqueue_event(event: dict[str, Any]) -> None:
+            try:
+                state.run_events.put(("event", event))
+            except BaseException:
+                pass
+
+        try:
+            result = adapter.run_graph(
+                graph_snapshot,
+                on_event=enqueue_event,
+                cancel=cancel_event,
+            )
+        except Exception as error:
+            result = {
+                "node_outputs": {},
+                "cancelled": cancel_event.is_set() if cancel_event is not None else False,
+                "failures": [{"node_id": None, "kind": "runner_error", "message": str(error)}],
+            }
+        state.run_events.put(("complete", result))
+
+    state.run_thread = threading.Thread(target=worker, name="interact-stand-in-run", daemon=True)
+    state.run_thread.start()
+
+
+def invalidate_results_from(
+    state: AppState,
+    affected_node_ids: set[str],
+    removed_node_ids: set[str] | None = None,
+) -> None:
+    """Mark affected descendants stale while retaining their previous outputs."""
+    removed = removed_node_ids or set()
+    downstream: dict[str, set[str]] = {node.file_id: set() for node in state.canvas.graph.nodes}
+    for link in state.canvas.graph.links:
+        output = state.canvas.graph.find_port(link.output_port_id)
+        input_port = state.canvas.graph.find_port(link.input_port_id)
+        source = state.canvas.graph.find_node(output.node_id) if output is not None else None
+        target = state.canvas.graph.find_node(input_port.node_id) if input_port is not None else None
+        if source is not None and target is not None:
+            downstream[source.file_id].add(target.file_id)
+
+    stale = set(affected_node_ids)
+    pending = list(affected_node_ids)
+    while pending:
+        for child in downstream.get(pending.pop(), set()):
+            if child not in stale:
+                stale.add(child)
+                pending.append(child)
+
+    for file_id in removed:
+        state.node_outputs.pop(file_id, None)
+        state.node_errors.pop(file_id, None)
+        state.canvas.node_outputs.pop(file_id, None)
+        state.canvas.node_errors.pop(file_id, None)
+        state.canvas.node_states.pop(file_id, None)
+        state.canvas.stale_node_ids.discard(file_id)
+        state.canvas.collapsed_node_ids.discard(file_id)
+    state.canvas.stale_node_ids.update(stale - removed)
+
+
+def _poll_run(state: AppState) -> None:
+    while True:
+        try:
+            kind, payload = state.run_events.get_nowait()
+        except queue.Empty:
+            break
+        if kind == "event":
+            node_id = payload["node_id"]
+            status_by_event = {
+                "node_started": "running",
+                "node_finished": "done",
+                "node_failed": "failed",
+                "node_skipped": "skipped",
+            }
+            node_status = status_by_event.get(payload["type"])
+            if node_status is not None:
+                state.canvas.node_states[node_id] = node_status
+            if payload["type"] == "node_failed":
+                state.node_errors[node_id] = {
+                    "kind": str(payload.get("kind", "failure")),
+                    "message": str(payload.get("message", "Node failed.")),
+                }
+        else:
+            state.node_outputs = payload["node_outputs"]
+            state.canvas.node_outputs = state.node_outputs
+            state.run_failures = payload["failures"]
+            for failure in payload["failures"]:
+                failed_node_id = failure.get("node_id")
+                if failed_node_id is not None:
+                    state.node_errors[failed_node_id] = {
+                        "kind": str(failure.get("kind", "failure")),
+                        "message": str(failure.get("message", "Node failed.")),
+                    }
+            state.canvas.node_errors = state.node_errors
+            state.run_active = False
+            state.cancel_event = None
+            if payload["failures"]:
+                state.run_message = payload["failures"][0].get(
+                    "message", payload["failures"][0].get("error", "Run failed.")
+                )
+            elif payload["cancelled"]:
+                state.run_message = "Run cancelled."
+            else:
+                state.run_message = "Run complete. Sample outputs are ready."
+    if state.run_thread is not None and not state.run_thread.is_alive():
+        state.run_thread.join()
+        state.run_thread = None
+
+
+def _duplicate_selected(state: AppState) -> None:
+    if not state.selected_node_ids:
+        return
+    before = copy.deepcopy(state.canvas.graph)
+    duplicates = state.canvas.graph.duplicate_nodes(state.selected_node_ids)
+    state.record_history(before, set())
+    state.selected_node_ids = {node.id for node in duplicates}
+    if duplicates:
+        state.selected_node_id = duplicates[-1].id
+
+
+def _request_action(state: AppState, action: str) -> None:
+    if state.run_active or state.worker_alive:
+        return
+    if action in {"save", "save_as"}:
+        _save(state, save_as=action == "save_as")
+        return
+    state.pending_action = action
+    if state.dirty:
+        state.show_unsaved_prompt = True
+    else:
+        _continue_pending_action(state)
+
+
+def _poll_dialogs(state: AppState) -> None:
+    if state.open_dialog is not None and state.open_dialog.ready():
+        paths = state.open_dialog.result()
+        state.open_dialog = None
+        if paths:
+            _open_file(state, Path(paths[0]))
+
+    if state.save_dialog is not None and state.save_dialog.ready():
+        path = state.save_dialog.result()
+        state.save_dialog = None
+        if path:
+            path = str(_with_interact_suffix(Path(path)))
+            try:
+                adapter.save_file(state.canvas.graph, path)
+            except ValueError as error:
+                state.error_message = str(error)
+            else:
+                state.current_path = Path(path)
+                state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
+                if state.pending_action:
+                    _continue_pending_action(state)
+        else:
+            state.pending_action = ""
+
+    if state.pdf_dialog is not None and state.pdf_dialog.ready():
+        paths = state.pdf_dialog.result()
+        state.pdf_dialog = None
+        if paths:
+            node = state.canvas.graph.find_node(state.selected_node_id or -1)
+            if node is not None and node.type_name == "pdf_source":
+                before = copy.deepcopy(state.canvas.graph)
+                node.params["path"] = paths[0]
+                state.canvas.semantic_change({node.file_id}, before=before)
+
+
+def _draw_unsaved_prompt(state: AppState) -> None:
+    if state.show_unsaved_prompt:
+        imgui.open_popup("Unsaved changes")
+        state.show_unsaved_prompt = False
+    if not imgui.begin_popup_modal("Unsaved changes", None, imgui.WindowFlags_.always_auto_resize)[0]:
+        return
+    imgui.text_wrapped("Save changes before continuing?")
+    imgui.separator()
+    if imgui.button("Save", ImVec2(96.0, 0.0)):
+        _save(state, save_as=state.current_path is None)
+        if state.error_message:
+            pass
+        elif state.save_dialog is not None:
+            imgui.close_current_popup()
+        elif state.current_path is not None and not state.dirty:
+            _continue_pending_action(state)
+            imgui.close_current_popup()
+    imgui.same_line()
+    if imgui.button("Discard", ImVec2(96.0, 0.0)):
+        _continue_pending_action(state)
+        imgui.close_current_popup()
+    imgui.same_line()
+    if imgui.button("Cancel", ImVec2(96.0, 0.0)):
+        state.pending_action = ""
+        imgui.close_current_popup()
+    imgui.end_popup()
+
+
+def _draw_file_error(state: AppState) -> None:
+    if state.error_message:
+        imgui.open_popup("File operation failed")
+    viewport = imgui.get_main_viewport()
+    imgui.set_next_window_pos(
+        viewport.pos + viewport.size * 0.5,
+        imgui.Cond_.always,
+        ImVec2(0.5, 0.5),
+    )
+    imgui.set_next_window_size(ImVec2(600.0, 150.0), imgui.Cond_.always)
+    if imgui.begin_popup_modal(
+        "File operation failed",
+        None,
+        imgui.WindowFlags_.no_resize | imgui.WindowFlags_.no_saved_settings,
+    )[0]:
+        imgui.text_wrapped(state.error_message)
+        if imgui.button("OK", ImVec2(100.0, 0.0)):
+            state.error_message = ""
+            if state.pending_action and state.dirty:
+                state.show_unsaved_prompt = True
+            imgui.close_current_popup()
+        imgui.end_popup()
+
+
+def _open_file(state: AppState, path: Path) -> bool:
+    try:
+        candidate = adapter.load_file(path)
+    except ValueError as error:
+        state.error_message = str(error)
+        return False
+    _replace_graph(state, candidate, path)
+    return True
+
+
+def parse_one_based_indexes(text: str) -> list[int]:
+    values = [value.strip() for value in text.split(",")]
+    if not values or any(not value for value in values):
+        raise ValueError("Enter one or more 1-based numbers, for example 1,3,5.")
+    try:
+        indexes = [int(value) for value in values]
+    except ValueError as error:
+        raise ValueError("Items must be 1-based numbers, for example 1,3,5.") from error
+    if any(index < 1 for index in indexes):
+        raise ValueError("Items must be 1-based numbers, for example 1,3,5.")
+    return indexes
+
+
+def incoming_image_count(state: AppState, node: adapter.Node) -> int:
+    if not node.inputs:
+        return 0
+    link = next((item for item in state.canvas.graph.links if item.input_port_id == node.inputs[0].id), None)
+    if link is None:
+        return 0
+    source_port = state.canvas.graph.find_port(link.output_port_id)
+    source_node = state.canvas.graph.find_node(source_port.node_id) if source_port is not None else None
+    value = canvas.preview_for_node(state.canvas, source_node) if source_node is not None else None
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, dict) and value.get("kind") == "image_group":
+        return len(value.get("images", []))
+    return 0
+
+
+def _draw_inspector(state: AppState, width: float, height: float) -> None:
+    imgui.push_style_var(imgui.StyleVar_.window_padding, ImVec2(18.0, 16.0))
+    imgui.push_style_var(imgui.StyleVar_.item_spacing, ImVec2(8.0, 11.0))
+    imgui.push_style_color(imgui.Col_.child_bg, theme.COLORS["toolbar"])
+    imgui.begin_child("inspector", ImVec2(width, height), imgui.ChildFlags_.borders)
+    imgui.set_cursor_pos(ImVec2(14.0, 14.0))
+    imgui.text("Properties")
+    imgui.separator()
+    node = state.canvas.graph.find_node(state.selected_node_id) if state.selected_node_id is not None else None
+    if node is not None:
+        graph_before = copy.deepcopy(state.canvas.graph)
+        imgui.text(node.type_name.replace("_", " ").title())
+        params_edited = False
+        name_edited = False
+        imgui.begin_disabled(state.run_active or state.worker_alive)
+
+        def text_field(label: str, value: str) -> tuple[bool, str]:
+            imgui.text(label)
+            imgui.set_next_item_width(-1.0)
+            return imgui.input_text(f"##{label}", value)
+
+        name_changed, node.name = text_field("Name", node.name)
+        name_edited |= name_changed
+        params = node.params
+        if node.type_name == "pdf_source":
+            changed, params["path"] = text_field("PDF path", params.get("path", ""))
+            params_edited |= changed
+            if imgui.button("Choose PDF..."):
+                state.pdf_dialog = pfd.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
+            changed, sha256 = text_field("SHA-256", params.get("sha256") or "")
+            params["sha256"] = sha256 or None
+            params_edited |= changed
+        elif node.type_name == "library_source":
+            changed, params["entry_id"] = text_field("Entry ID", params.get("entry_id", ""))
+            params_edited |= changed
+            changed, params["sha256"] = text_field("SHA-256", params.get("sha256", ""))
+            params_edited |= changed
+        elif node.type_name == "pick":
+            raw = ",".join(str(value) for value in params.get("items", []))
+            changed, raw = text_field("Items (1-based)", raw)
+            if changed:
+                try:
+                    params["items"] = parse_one_based_indexes(raw)
+                    params_edited = True
+                    state.error_message = ""
+                except ValueError as error:
+                    state.error_message = str(error)
+        elif node.type_name == "group":
+            order = params.get("order")
+            if order is None:
+                imgui.text("Order: original")
+                incoming_count = incoming_image_count(state, node)
+                if incoming_count > 0 and imgui.button("Customize order"):
+                    params["order"] = list(range(1, incoming_count + 1))
+                    params_edited = True
+                elif incoming_count == 0:
+                    imgui.text_colored(theme.COLORS["muted"], "Run once to determine incoming image count.")
+            else:
+                incoming_count = incoming_image_count(state, node)
+                mismatch = adapter.validate_group_order(order, incoming_count if incoming_count > 0 else None)
+                if mismatch:
+                    imgui.text_colored(theme.COLORS["warning"], mismatch)
+                    if imgui.button("Reset order"):
+                        params.pop("order", None)
+                        params_edited = True
+                imgui.text("Order")
+                for index, item in enumerate(order):
+                    imgui.push_id(f"order-{index}")
+                    if index > 0 and imgui.small_button("Up"):
+                        order[index - 1], order[index] = order[index], order[index - 1]
+                        params_edited = True
+                    imgui.same_line()
+                    if index + 1 < len(order) and imgui.small_button("Down"):
+                        order[index], order[index + 1] = order[index + 1], order[index]
+                        params_edited = True
+                    imgui.same_line()
+                    imgui.text(str(item))
+                    imgui.pop_id()
+                if imgui.button("Use original order"):
+                    params.pop("order", None)
+                    params_edited = True
+        elif node.type_name == "merge":
+            imgui.text("Separator")
+            params["separator"] = imgui.input_text_multiline(
+                "##Separator", params.get("separator", "\n\n"), ImVec2(-1.0, 96.0)
+            )[1]
+            params_edited |= imgui.is_item_edited()
+            imgui.text("Incoming texts")
+            incoming_links = [
+                link for link in state.canvas.graph.links
+                if link.input_port_id == node.inputs[0].id
+            ]
+            for index, link in enumerate(incoming_links):
+                source_port = state.canvas.graph.find_port(link.output_port_id)
+                source_node = state.canvas.graph.find_node(source_port.node_id) if source_port else None
+                label = source_node.name or source_node.type_name if source_node else "Unknown"
+                imgui.push_id(f"merge-link-{link.id}")
+                if index > 0 and imgui.small_button("Up"):
+                    before = copy.deepcopy(state.canvas.graph)
+                    state.canvas.graph.move_link(link.id, -1)
+                    state.canvas.semantic_change({node.file_id}, before=before)
+                imgui.same_line()
+                if index + 1 < len(incoming_links) and imgui.small_button("Down"):
+                    before = copy.deepcopy(state.canvas.graph)
+                    state.canvas.graph.move_link(link.id, 1)
+                    state.canvas.semantic_change({node.file_id}, before=before)
+                imgui.same_line()
+                imgui.text(label)
+                imgui.pop_id()
+        imgui.end_disabled()
+        if params_edited:
+            state.canvas.semantic_change({node.file_id}, before=graph_before)
+        elif name_edited:
+            state.record_history(graph_before, set())
+
+        imgui.separator()
+        imgui.text("Run preview")
+        failure = state.node_errors.get(node.file_id)
+        if failure:
+            imgui.text_colored(theme.COLORS["warning"], failure["kind"])
+            imgui.text_wrapped(failure["message"])
+        preview = canvas.preview_for_node(state.canvas, node)
+        if preview is not None:
+            if imgui.small_button("Expand preview" if node.file_id in state.canvas.collapsed_node_ids else "Collapse preview"):
+                state.canvas.toggle_preview(node.file_id)
+            if node.file_id not in state.canvas.collapsed_node_ids:
+                imgui.begin_child(
+                    f"preview-{node.file_id}",
+                    ImVec2(-1.0, 120.0),
+                    imgui.ChildFlags_.borders,
+                    imgui.WindowFlags_.no_scrollbar | imgui.WindowFlags_.no_scroll_with_mouse,
+                )
+                for line in canvas.bounded_preview_lines(preview, 5, 72):
+                    imgui.text_wrapped(line)
+                imgui.end_child()
+        elif failure:
+            pass
+        elif not node.outputs:
+            imgui.text_colored(theme.COLORS["muted"], "This node has no outputs.")
+        else:
+            imgui.text_colored(theme.COLORS["muted"], "Run the graph to generate output.")
+    else:
+        imgui.text_colored(theme.COLORS["muted"], "Select a node to edit its properties.")
+    imgui.end_child()
+    imgui.pop_style_color()
+    imgui.pop_style_var(2)
+
+
+def status_text(state: AppState) -> str:
+    if state.error_message:
+        return state.error_message
+    if state.canvas.stale_node_ids:
+        return "Results stale"
+    if state.run_message:
+        return state.run_message
+    if state.dirty:
+        return "Unsaved changes"
+    return "Ready"
+
+
+def _draw_status(state: AppState) -> None:
+    imgui.push_style_color(imgui.Col_.child_bg, theme.COLORS["toolbar"])
+    state.canvas.status_visible = imgui.begin_child(
+        "status", ImVec2(0.0, theme.SIZES["status_height"]), imgui.ChildFlags_.borders
+    )
+    imgui.set_cursor_pos(ImVec2(14.0, 6.0))
+    counts = f"{len(state.canvas.graph.nodes)} nodes    {len(state.canvas.graph.links)} links"
+    status = status_text(state)
+    status = f"{counts}    |    {status}"
+    imgui.text_colored(theme.COLORS["warning"] if state.dirty or state.error_message else theme.COLORS["muted"], status)
+    imgui.end_child()
+    imgui.pop_style_color()
+
+
+def _draw_shortcuts(state: AppState) -> None:
+    if imgui.is_any_item_active():
+        return
+    if state.run_active or state.worker_alive:
+        if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
+            if state.cancel_event is not None:
+                state.cancel_event.set()
+        return
+    for key, action in ((imgui.Key.n, "new"), (imgui.Key.o, "open"), (imgui.Key.s, "save")):
+        if imgui.shortcut(imgui.Key.mod_ctrl | key, imgui.InputFlags_.route_global):
+            _request_action(state, action)
+    if imgui.shortcut(imgui.Key.mod_shift | imgui.Key.a, imgui.InputFlags_.route_global):
+        state.canvas.open_add_menu()
+        state.canvas.add_menu_position = imgui.get_mouse_pos()
+    if imgui.shortcut(imgui.Key.mod_shift | imgui.Key.d, imgui.InputFlags_.route_global):
+        _duplicate_selected(state)
+    if imgui.shortcut(imgui.Key.mod_ctrl | imgui.Key.z, imgui.InputFlags_.route_global):
+        state.undo()
+    if imgui.shortcut(imgui.Key.mod_ctrl | imgui.Key.y, imgui.InputFlags_.route_global):
+        state.redo()
+    if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
+        if state.run_active or state.worker_alive:
+            if state.cancel_event is not None:
+                state.cancel_event.set()
+        else:
+            _start_run(state)
+
+
+def _draw_ui(state: AppState) -> None:
+    _poll_run(state)
+    _draw_shortcuts(state)
+    _poll_dialogs(state)
+    _ensure_editor(state)
+    _toolbar(state)
+    _ensure_editor(state)
+    available = imgui.get_content_region_avail()
+    status_reservation = theme.SIZES["status_height"] + 10.0
+    body_height = max(0.0, available.y - status_reservation)
+    body_width = available.x
+    inspector_width = min(320.0, max(260.0, body_width * 0.25))
+
+    previous_editor = ed.get_current_editor()
+    ed.set_current_editor(state.canvas.editor)
+    selected_nodes = ed.get_selected_nodes()
+    state.selected_node_ids = {node.id() for node in selected_nodes}
+    if selected_nodes:
+        state.selected_node_id = selected_nodes[-1].id()
+    else:
+        state.selected_node_id = None
+    ed.set_current_editor(previous_editor)
+
+    _draw_inspector(state, inspector_width, body_height)
+    imgui.same_line(0.0, 0.0)
+    canvas_width = max(100.0, body_width - inspector_width)
+    state.canvas.input_disabled = state.run_active or state.worker_alive
+    canvas.draw_canvas(state.canvas, ImVec2(canvas_width, body_height))
+    state.canvas.input_disabled = False
+    _draw_status(state)
+    _draw_unsaved_prompt(state)
+    _draw_file_error(state)
+
+
+def _confirm_exit(state: AppState) -> bool:
+    if not state.dirty:
+        return True
+    state.pending_action = "close"
+    state.show_unsaved_prompt = True
+    return False
+
+
+def draw_app(state: AppState) -> None:
+    if state.canvas.editor is None:
+        theme.apply_imgui_style()
+        _ensure_editor(state)
+    _draw_ui(state)
+
+
+def main() -> None:
+    state = AppState()
+    params = hello_imgui.RunnerParams()
+    params.app_window_params.window_title = "Interact"
+    params.app_window_params.window_geometry.size = [1360, 860]
+    params.callbacks.confirm_exit = lambda: _confirm_exit(state)
+    params.callbacks.show_gui = lambda: draw_app(state)
+    try:
+        immapp.run(runner_params=params)
+    finally:
+        if state.canvas.editor is not None:
+            ed.destroy_editor(state.canvas.editor)
+
+
+if __name__ == "__main__":
+    main()
