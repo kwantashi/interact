@@ -175,7 +175,7 @@ def _toolbar(state: AppState) -> None:
     if state.run_active or state.worker_alive:
         can_cancel = state.cancel_event is not None and not state.cancel_event.is_set()
         imgui.begin_disabled(not can_cancel)
-        if imgui.button("Cancel"):
+        if imgui.button("Cancel" if can_cancel else "Cancelling..."):
             _request_cancel(state)
         imgui.end_disabled()
     else:

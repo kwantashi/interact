@@ -428,6 +428,45 @@ def test_f5_cancel_shows_cancelling_message_immediately(monkeypatch):
     assert state.run_message == "Cancelling... finishing the current node"
 
 
+def test_toolbar_shows_disabled_cancelling_button_after_cancel(monkeypatch):
+    state = app.AppState()
+    state.run_active = True
+    state.cancel_event = threading.Event()
+    state.cancel_event.set()
+    button_labels = []
+    disabled_values = []
+
+    for name in (
+        "push_style_color",
+        "begin_child",
+        "set_cursor_pos",
+        "text_colored",
+        "same_line",
+        "text",
+        "end_disabled",
+        "end_child",
+        "pop_style_color",
+    ):
+        monkeypatch.setattr(app.imgui, name, lambda *_args: None)
+    monkeypatch.setattr(app.imgui, "calc_text_size", lambda *_args: app.ImVec2(10.0, 10.0))
+    monkeypatch.setattr(app.imgui, "get_window_width", lambda: 1200.0)
+    monkeypatch.setattr(
+        app.imgui,
+        "begin_disabled",
+        lambda disabled: disabled_values.append(disabled),
+    )
+    monkeypatch.setattr(
+        app.imgui,
+        "button",
+        lambda label: button_labels.append(label) or False,
+    )
+
+    app._toolbar(state)
+
+    assert "Cancelling..." in button_labels
+    assert disabled_values[-1] is True
+
+
 def test_canvas_graph_edits_are_rejected_during_a_run(monkeypatch):
     canvas_state = app.canvas.CanvasState(graph=adapter.initial_graph())
     canvas_state.edits_disabled = True
@@ -473,6 +512,54 @@ def test_canvas_graph_edits_are_rejected_during_a_run(monkeypatch):
     assert canvas_state.graph.nodes == original_nodes
     assert canvas_state.graph.links == original_links
     assert canvas_state.add_menu_open is False
+
+
+def test_drag_records_one_undo_entry_after_mouse_release(monkeypatch):
+    state = app.AppState()
+    graph = adapter.Graph.empty()
+    node = graph.add_node("viewer", (10.0, 20.0))
+    state.canvas.graph = graph
+    state.canvas.fit_on_frame = -1
+    canvas_state = state.canvas
+    positions = iter(
+        (
+            app.ImVec2(100.0, 120.0),
+            app.ImVec2(200.0, 220.0),
+            app.ImVec2(300.0, 320.0),
+            app.ImVec2(300.0, 320.0),
+            app.ImVec2(300.0, 320.0),
+        )
+    )
+    mouse_states = iter((True, False))
+    monkeypatch.setattr(app.canvas.ed, "get_current_editor", lambda: None)
+    monkeypatch.setattr(app.canvas.ed, "set_current_editor", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.ed, "begin", lambda *_args: None)
+    monkeypatch.setattr(
+        app.canvas.ed, "get_screen_size", lambda: app.ImVec2(400.0, 300.0)
+    )
+    monkeypatch.setattr(
+        app.canvas.ed, "get_node_position", lambda _node_id: next(positions)
+    )
+    monkeypatch.setattr(app.canvas.ed, "end", lambda: None)
+    monkeypatch.setattr(app.canvas.imgui, "is_mouse_down", lambda _button: next(mouse_states))
+    monkeypatch.setattr(app.canvas, "_draw_node", lambda *_args: None)
+    monkeypatch.setattr(app.canvas, "_draw_links", lambda *_args: None)
+    monkeypatch.setattr(app.canvas, "_handle_new_links", lambda *_args: None)
+    monkeypatch.setattr(app.canvas, "_handle_deletions", lambda *_args: None)
+    monkeypatch.setattr(app.canvas, "_handle_context_menu", lambda *_args: None)
+
+    for _ in range(4):
+        app.canvas.draw_canvas(canvas_state, app.ImVec2(400.0, 300.0))
+
+    assert state.undo_stack == []
+    assert canvas_state.position_before_snapshot is not None
+    app.canvas.draw_canvas(canvas_state, app.ImVec2(400.0, 300.0))
+
+    assert len(state.undo_stack) == 1
+    assert canvas_state.position_before_snapshot is None
+    state.undo()
+    assert state.canvas.graph.nodes[0].id == node.id
+    assert state.canvas.graph.nodes[0].position == (10.0, 20.0)
 
 
 def test_cache_cleanup_runs_on_worker_and_does_not_discard_results(monkeypatch):

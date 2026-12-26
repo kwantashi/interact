@@ -462,7 +462,11 @@ def draw_canvas(state: CanvasState, size: ImVec2) -> None:
     _handle_context_menu(state, graph_before)
     ed.end()
 
-    if state.position_before_snapshot is not None and not position_changed:
+    if (
+        state.position_before_snapshot is not None
+        and not position_changed
+        and not imgui.is_mouse_down(0)
+    ):
         if state.on_position_change is not None:
             state.on_position_change(state.position_before_snapshot)
         state.position_before_snapshot = None
