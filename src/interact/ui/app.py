@@ -6,6 +6,7 @@ import copy
 import os
 import queue
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,13 @@ from imgui_bundle import (
     ImVec2,
 )
 
+from interact import cache
+from interact.errors import InvalidGraphError
+from interact.format import graph_from_data
+from interact.validate import validate_graph
 from interact.ui import adapter, canvas, theme
+
+_ENGINE_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interact-engine")
 
 
 @dataclass
@@ -42,16 +49,19 @@ class AppState:
     pending_action: str = ""
     show_unsaved_prompt: bool = False
     error_message: str = ""
-    run_thread: threading.Thread | None = None
+    run_future: Future[None] | None = None
     cancel_event: threading.Event | None = None
     run_events: queue.Queue[tuple[str, Any]] = field(default_factory=queue.Queue)
     run_active: bool = False
     node_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    source_documents: dict[str, dict[str, Any]] = field(default_factory=dict)
     run_failures: list[dict[str, Any]] = field(default_factory=list)
+    run_warnings: list[str] = field(default_factory=list)
     run_message: str = ""
     node_errors: dict[str, dict[str, str]] = field(default_factory=dict)
     undo_stack: list[GraphHistoryEntry] = field(default_factory=list)
     redo_stack: list[GraphHistoryEntry] = field(default_factory=list)
+    run_refusal_message: str = ""
 
     def __post_init__(self) -> None:
         self.saved_snapshot = adapter.graph_snapshot(self.canvas.graph)
@@ -64,6 +74,7 @@ class AppState:
         affected_node_ids: set[str],
         removed_node_ids: set[str] | None = None,
     ) -> None:
+        self.run_refusal_message = ""
         after = copy.deepcopy(self.canvas.graph)
         entry = GraphHistoryEntry(copy.deepcopy(before), after, affected_node_ids)
         self.undo_stack.append(entry)
@@ -73,6 +84,7 @@ class AppState:
         invalidate_results_from(self, affected_node_ids, removed_node_ids or set())
 
     def restore_history(self, graph: adapter.Graph, affected_node_ids: set[str]) -> None:
+        self.run_refusal_message = ""
         current_ids = {node.file_id for node in self.canvas.graph.nodes}
         target_ids = {node.file_id for node in graph.nodes}
         removed_ids = current_ids - target_ids
@@ -107,17 +119,20 @@ class AppState:
 
     def reset_run_results(self) -> None:
         self.node_outputs.clear()
+        self.source_documents.clear()
         self.run_failures.clear()
+        self.run_warnings.clear()
         self.node_errors.clear()
         self.canvas.node_states.clear()
         self.canvas.node_outputs.clear()
         self.canvas.node_errors.clear()
         self.canvas.stale_node_ids.clear()
         self.run_message = ""
+        self.run_refusal_message = ""
 
     @property
     def worker_alive(self) -> bool:
-        return self.run_thread is not None and self.run_thread.is_alive()
+        return self.run_future is not None and not self.run_future.done()
 
     @property
     def dirty(self) -> bool:
@@ -158,9 +173,10 @@ def _toolbar(state: AppState) -> None:
     imgui.end_disabled()
     imgui.same_line()
     if state.run_active or state.worker_alive:
-        imgui.begin_disabled(not adapter.supports_cancel())
-        if imgui.button("Cancel") and state.cancel_event is not None:
-            state.cancel_event.set()
+        can_cancel = state.cancel_event is not None and not state.cancel_event.is_set()
+        imgui.begin_disabled(not can_cancel)
+        if imgui.button("Cancel"):
+            _request_cancel(state)
         imgui.end_disabled()
     else:
         if imgui.button("Run (F5)"):
@@ -184,6 +200,7 @@ def _replace_graph(state: AppState, graph: adapter.Graph, path: Path | None) -> 
     state.undo_stack.clear()
     state.redo_stack.clear()
     state.current_path = path
+    state.run_refusal_message = ""
     state.saved_snapshot = adapter.graph_snapshot(graph)
     state.error_message = ""
     state.reset_run_results()
@@ -266,47 +283,84 @@ def _continue_pending_action(state: AppState) -> None:
     elif action == "save_as":
         _save(state, save_as=True)
     elif action == "close":
+        if state.cancel_event is not None:
+            state.cancel_event.set()
         hello_imgui.get_runner_params().app_shall_exit = True
 
 
 def _start_run(state: AppState) -> None:
     if state.run_active or state.worker_alive:
         return
+
+    state.run_refusal_message = ""
     missing = adapter.missing_inputs(state.canvas.graph)
     if missing:
-        state.run_message = "Connect required inputs: " + ", ".join(missing)
+        state.run_refusal_message = "Connect required inputs: " + ", ".join(missing)
         return
+
+    engine_graph = graph_from_data(adapter.graph_to_document(state.canvas.graph))
+    errors = validate_graph(engine_graph)
+    if errors:
+        state.run_refusal_message = "\n".join(errors)
+        return
+
+    pdf_sources = [
+        node for node in state.canvas.graph.nodes if node.type_name == "pdf_source"
+    ]
+    if any(not node.params.get("path", "").strip() for node in pdf_sources):
+        state.run_refusal_message = "Choose a PDF path for every PDF source before running."
+        return
+
+    if state.current_path is None:
+        if any(
+            not os.path.isabs(node.params["path"])
+            for node in pdf_sources
+        ):
+            state.run_refusal_message = "Save the recipe first, or choose a full path."
+            return
 
     state.reset_run_results()
     graph_snapshot = copy.deepcopy(state.canvas.graph)
-    cancel_event = threading.Event() if adapter.supports_cancel() else None
+    cancel_event = threading.Event()
     state.cancel_event = cancel_event
     state.run_active = True
-    state.run_message = "Running stand-in samples..."
+    state.run_message = "Running..."
+    recipe_path = state.current_path or (Path.cwd() / "Untitled.interact")
 
     def worker() -> None:
-        def enqueue_event(event: dict[str, Any]) -> None:
-            try:
-                state.run_events.put(("event", event))
-            except BaseException:
-                pass
+        def enqueue_event(event: dict[str, str]) -> None:
+            state.run_events.put(("event", event))
 
+        result: dict[str, Any]
         try:
             result = adapter.run_graph(
                 graph_snapshot,
+                recipe_path=recipe_path,
                 on_event=enqueue_event,
                 cancel=cancel_event,
             )
         except Exception as error:
+            message = (
+                "\n".join(error.errors)
+                if isinstance(error, InvalidGraphError)
+                else str(error)
+            )
             result = {
                 "node_outputs": {},
+                "source_documents": {},
                 "cancelled": cancel_event.is_set() if cancel_event is not None else False,
-                "failures": [{"node_id": None, "kind": "runner_error", "message": str(error)}],
+                "failures": [{"node_id": None, "kind": "runner_error", "message": message}],
+                "warnings": [],
             }
+        try:
+            cache.enforce_limit()
+        except Exception as error:
+            result.setdefault("warnings", []).append(
+                f"Cache cleanup failed: {error}"
+            )
         state.run_events.put(("complete", result))
 
-    state.run_thread = threading.Thread(target=worker, name="interact-stand-in-run", daemon=True)
-    state.run_thread.start()
+    state.run_future = _ENGINE_WORKER.submit(worker)
 
 
 def invalidate_results_from(
@@ -357,6 +411,7 @@ def _poll_run(state: AppState) -> None:
                 "node_finished": "done",
                 "node_failed": "failed",
                 "node_skipped": "skipped",
+                "node_cancelled": "cancelled",
             }
             node_status = status_by_event.get(payload["type"])
             if node_status is not None:
@@ -369,7 +424,9 @@ def _poll_run(state: AppState) -> None:
         else:
             state.node_outputs = payload["node_outputs"]
             state.canvas.node_outputs = state.node_outputs
+            state.source_documents = payload.get("source_documents", {})
             state.run_failures = payload["failures"]
+            state.run_warnings = payload.get("warnings", [])
             for failure in payload["failures"]:
                 failed_node_id = failure.get("node_id")
                 if failed_node_id is not None:
@@ -380,17 +437,22 @@ def _poll_run(state: AppState) -> None:
             state.canvas.node_errors = state.node_errors
             state.run_active = False
             state.cancel_event = None
-            if payload["failures"]:
+            if payload["cancelled"]:
+                state.run_message = "Run cancelled."
+            elif payload["failures"]:
                 state.run_message = payload["failures"][0].get(
                     "message", payload["failures"][0].get("error", "Run failed.")
                 )
-            elif payload["cancelled"]:
-                state.run_message = "Run cancelled."
             else:
-                state.run_message = "Run complete. Sample outputs are ready."
-    if state.run_thread is not None and not state.run_thread.is_alive():
-        state.run_thread.join()
-        state.run_thread = None
+                state.run_message = "Run complete. Outputs are ready."
+    if state.run_future is not None and state.run_future.done():
+        state.run_future = None
+
+
+def _request_cancel(state: AppState) -> None:
+    if state.cancel_event is not None and not state.cancel_event.is_set():
+        state.cancel_event.set()
+        state.run_message = "Cancelling... finishing the current node"
 
 
 def _duplicate_selected(state: AppState) -> None:
@@ -692,6 +754,8 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
 def status_text(state: AppState) -> str:
     if state.error_message:
         return state.error_message
+    if state.run_refusal_message:
+        return state.run_refusal_message
     if state.canvas.stale_node_ids:
         return "Results stale"
     if state.run_message:
@@ -720,8 +784,7 @@ def _draw_shortcuts(state: AppState) -> None:
         return
     if state.run_active or state.worker_alive:
         if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
-            if state.cancel_event is not None:
-                state.cancel_event.set()
+            _request_cancel(state)
         return
     for key, action in ((imgui.Key.n, "new"), (imgui.Key.o, "open"), (imgui.Key.s, "save")):
         if imgui.shortcut(imgui.Key.mod_ctrl | key, imgui.InputFlags_.route_global):
@@ -769,9 +832,9 @@ def _draw_ui(state: AppState) -> None:
     _draw_inspector(state, inspector_width, body_height)
     imgui.same_line(0.0, 0.0)
     canvas_width = max(100.0, body_width - inspector_width)
-    state.canvas.input_disabled = state.run_active or state.worker_alive
+    state.canvas.edits_disabled = state.run_active or state.worker_alive
     canvas.draw_canvas(state.canvas, ImVec2(canvas_width, body_height))
-    state.canvas.input_disabled = False
+    state.canvas.edits_disabled = False
     _draw_status(state)
     _draw_unsaved_prompt(state)
     _draw_file_error(state)
@@ -779,6 +842,8 @@ def _draw_ui(state: AppState) -> None:
 
 def _confirm_exit(state: AppState) -> bool:
     if not state.dirty:
+        if state.cancel_event is not None:
+            state.cancel_event.set()
         return True
     state.pending_action = "close"
     state.show_unsaved_prompt = True
@@ -802,6 +867,9 @@ def main() -> None:
     try:
         immapp.run(runner_params=params)
     finally:
+        if state.cancel_event is not None:
+            state.cancel_event.set()
+        _ENGINE_WORKER.shutdown(wait=True)
         if state.canvas.editor is not None:
             ed.destroy_editor(state.canvas.editor)
 

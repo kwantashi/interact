@@ -1,12 +1,34 @@
 import copy
 import json
 import os
+import threading
 from pathlib import Path
 
 from imgui_bundle import imgui_node_editor as ed  # type: ignore[import-not-found]
 from imgui_bundle.immapp import testing
+import pytest
 
+from interact.errors import InvalidGraphError
 from interact.ui import adapter, app
+
+
+ROOT = Path(__file__).resolve().parents[2]
+VALID_RECIPE = ROOT / "examples" / "valid.interact"
+
+
+def state_with_saved_example():
+    state = app.AppState()
+    state.canvas.graph = adapter.load_file(VALID_RECIPE)
+    state.current_path = VALID_RECIPE
+    state.saved_snapshot = adapter.graph_snapshot(state.canvas.graph)
+    return state
+
+
+def finish_run(state):
+    future = state.run_future
+    assert future is not None
+    future.result(timeout=30)
+    app._poll_run(state)
 
 
 def test_invalid_open_leaves_current_graph_untouched(tmp_path):
@@ -169,24 +191,24 @@ def test_opened_document_recreates_editor_and_renders(tmp_path: Path):
 
 
 def test_run_uses_single_worker_and_publishes_outputs_on_gui_poll():
-    state = app.AppState()
-    state.canvas.graph = adapter.initial_graph()
+    state = state_with_saved_example()
 
     app._start_run(state)
-    first_worker = state.run_thread
+    first_worker = state.run_future
     assert first_worker is not None
     app._start_run(state)
-    assert state.run_thread is first_worker
+    assert state.run_future is first_worker
 
-    first_worker.join(timeout=2.0)
-    assert not first_worker.is_alive()
+    first_worker.result(timeout=30)
     assert state.canvas.node_states == {}
     app._poll_run(state)
 
     assert not state.run_active
     assert state.node_outputs
+    assert state.source_documents
     assert len(state.canvas.node_states) == 3
     assert all(status == "done" for status in state.canvas.node_states.values())
+    assert state.run_message == "Run complete. Outputs are ready."
 
 
 def test_incoming_image_count_uses_linked_result():
@@ -267,41 +289,248 @@ def test_shift_a_opens_add_menu_and_shift_d_duplicates(monkeypatch):
 
 def test_status_text_reports_stale_before_run_complete():
     state = app.AppState()
-    state.run_message = "Run complete. Sample outputs are ready."
+    state.run_message = "Run complete. Outputs are ready."
     state.canvas.stale_node_ids.add("1")
 
     assert app.status_text(state) == "Results stale"
 
 
+def test_refusal_message_precedes_stale_status_and_clears_on_graph_edit():
+    state = state_with_saved_example()
+    state.current_path = None
+    state.canvas.stale_node_ids.add("old-result")
+
+    app._start_run(state)
+
+    message = "Save the recipe first, or choose a full path."
+    assert state.run_refusal_message == message
+    assert state.canvas.stale_node_ids == {"old-result"}
+    assert app.status_text(state) == message
+
+    before = copy.deepcopy(state.canvas.graph)
+    state.canvas.graph.nodes[0].name = "Edited source"
+    state.record_history(before, set())
+
+    assert state.run_refusal_message == ""
+    assert app.status_text(state) == "Results stale"
+
+
+def test_saved_edited_graph_with_relative_pdf_path_runs():
+    state = state_with_saved_example()
+    state.canvas.graph.nodes[0].name = "Renamed source"
+    assert state.dirty
+    assert not os.path.isabs(state.canvas.graph.nodes[0].params["path"])
+
+    app._start_run(state)
+    finish_run(state)
+
+    assert state.run_refusal_message == ""
+    assert state.node_outputs
+    assert state.run_message == "Run complete. Outputs are ready."
+
+
 def test_run_action_names_missing_inputs_without_starting_worker():
     state = app.AppState()
     node = state.canvas.graph.add_node("extract_text", (0.0, 0.0))
+    previous_outputs = {"old": {"out": "retained"}}
+    state.node_outputs = previous_outputs.copy()
+    state.canvas.node_outputs = state.node_outputs
+    state.source_documents = {"old-sha": {"data": b"retained"}}
 
     app._start_run(state)
 
-    assert state.run_thread is None
-    assert f"{node.name}.document" in state.run_message
+    assert state.run_future is None
+    assert f"{node.name}.document" in state.run_refusal_message
+    assert state.node_outputs == previous_outputs
+    assert state.source_documents == {"old-sha": {"data": b"retained"}}
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected_message"),
+    [
+        ("missing", "Connect required inputs:"),
+        ("invalid", "unknown param"),
+        ("empty_path", "Choose a PDF path"),
+        ("unsaved_relative", "Save the recipe first, or choose a full path."),
+    ],
+)
+def test_run_refusals_preserve_previous_results(refusal, expected_message):
+    state = state_with_saved_example()
+    graph = state.canvas.graph
+    if refusal == "missing":
+        graph.remove_link(graph.links[-1].id)
+    elif refusal == "invalid":
+        graph.nodes[1].params["unexpected"] = True
+    elif refusal == "empty_path":
+        graph.nodes[0].params["path"] = ""
+    else:
+        state.current_path = None
+        graph.nodes[0].params["path"] = "sample.pdf"
+
+    previous_outputs = {"old": {"out": "retained"}}
+    previous_documents = {"old-sha": {"data": b"retained"}}
+    previous_states = {"old": "done"}
+    state.node_outputs = previous_outputs.copy()
+    state.source_documents = previous_documents.copy()
+    state.canvas.node_outputs = state.node_outputs
+    state.canvas.node_states = previous_states.copy()
+
+    app._start_run(state)
+
+    assert state.run_future is None
+    assert expected_message in state.run_refusal_message
+    assert state.node_outputs == previous_outputs
+    assert state.canvas.node_outputs == previous_outputs
+    assert state.source_documents == previous_documents
+    assert state.canvas.node_states == previous_states
+
+
+def test_node_cancelled_event_and_cancelled_run_status_are_applied_on_gui_thread():
+    state = app.AppState()
+    state.run_events.put(
+        ("event", {"type": "node_cancelled", "node_id": "node-1"})
+    )
+    state.run_events.put(
+        (
+            "complete",
+            {
+                "node_outputs": {},
+                "source_documents": {},
+                "failures": [],
+                "warnings": [],
+                "cancelled": True,
+            },
+        )
+    )
+    state.run_active = True
+
+    app._poll_run(state)
+
+    assert state.canvas.node_states["node-1"] == "cancelled"
+    assert state.run_message == "Run cancelled."
+    assert state.run_active is False
+
+
+def test_f5_cancel_shows_cancelling_message_immediately(monkeypatch):
+    state = app.AppState()
+    state.run_active = True
+    state.cancel_event = threading.Event()
+    monkeypatch.setattr(app.imgui, "is_any_item_active", lambda: False)
+    monkeypatch.setattr(
+        app.imgui,
+        "shortcut",
+        lambda chord, _flags: chord == app.imgui.Key.f5,
+    )
+
+    app._draw_shortcuts(state)
+
+    assert state.cancel_event.is_set()
+    assert state.run_message == "Cancelling... finishing the current node"
+
+
+def test_canvas_graph_edits_are_rejected_during_a_run(monkeypatch):
+    canvas_state = app.canvas.CanvasState(graph=adapter.initial_graph())
+    canvas_state.edits_disabled = True
+    original_nodes = copy.deepcopy(canvas_state.graph.nodes)
+    original_links = copy.deepcopy(canvas_state.graph.links)
+    rejected = []
+    monkeypatch.setattr(app.canvas.ed, "begin_create", lambda *_args: True)
+    monkeypatch.setattr(app.canvas.ed, "query_new_link", lambda *_args: True)
+    monkeypatch.setattr(app.canvas.ed, "reject_new_item", lambda *_args: rejected.append("link"))
+    monkeypatch.setattr(app.canvas.ed, "end_create", lambda: None)
+    monkeypatch.setattr(app.canvas.ed, "begin_delete", lambda: True)
+
+    deleted_link_queries = iter((True, False))
+    deleted_node_queries = iter((True, False))
+    monkeypatch.setattr(
+        app.canvas.ed,
+        "query_deleted_link",
+        lambda _link_id: next(deleted_link_queries),
+    )
+    monkeypatch.setattr(
+        app.canvas.ed,
+        "query_deleted_node",
+        lambda _node_id: next(deleted_node_queries),
+    )
+    monkeypatch.setattr(
+        app.canvas.ed,
+        "reject_deleted_item",
+        lambda: rejected.append("delete"),
+    )
+    monkeypatch.setattr(app.canvas.ed, "end_delete", lambda: None)
+    canvas_state.add_menu_open = True
+    monkeypatch.setattr(
+        app.canvas.ed,
+        "show_background_context_menu",
+        lambda: pytest.fail("context menus must not open during a run"),
+    )
+
+    app.canvas._handle_new_links(canvas_state, copy.deepcopy(canvas_state.graph))
+    app.canvas._handle_deletions(canvas_state, copy.deepcopy(canvas_state.graph))
+    app.canvas._handle_context_menu(canvas_state, copy.deepcopy(canvas_state.graph))
+
+    assert rejected == ["link", "delete", "delete"]
+    assert canvas_state.graph.nodes == original_nodes
+    assert canvas_state.graph.links == original_links
+    assert canvas_state.add_menu_open is False
+
+
+def test_cache_cleanup_runs_on_worker_and_does_not_discard_results(monkeypatch):
+    state = state_with_saved_example()
+    cleanup_threads = []
+
+    def fail_cleanup():
+        cleanup_threads.append(threading.get_ident())
+        raise OSError("cleanup failure")
+
+    monkeypatch.setattr(app.cache, "enforce_limit", fail_cleanup)
+
+    app._start_run(state)
+    finish_run(state)
+
+    assert cleanup_threads
+    assert cleanup_threads[0] != threading.get_ident()
+    assert state.node_outputs
+    assert state.source_documents
+    assert state.run_warnings == ["Cache cleanup failed: cleanup failure"]
+
+
+def test_worker_displays_joined_engine_validation_errors(monkeypatch):
+    state = state_with_saved_example()
+
+    def invalid_engine_run(*_args, **_kwargs):
+        raise InvalidGraphError(
+            ["node 'extract': input port 'document' is not connected"]
+        )
+
+    monkeypatch.setattr(adapter, "run_graph", invalid_engine_run)
+
+    app._start_run(state)
+    finish_run(state)
+
+    assert state.run_message == (
+        "node 'extract': input port 'document' is not connected"
+    )
 
 
 def test_failed_node_message_is_applied_by_gui_poll():
-    state = app.AppState()
-    graph = adapter.initial_graph()
-    graph.nodes[0].params["path"] = "fail:requested"
-    state.canvas.graph = graph
+    state = state_with_saved_example()
+    graph = state.canvas.graph
+    source = graph.nodes[0]
+    source.params["sha256"] = "0" * 64
+    state.saved_snapshot = adapter.graph_snapshot(graph)
 
     app._start_run(state)
-    worker = state.run_thread
-    assert worker is not None
-    worker.join(timeout=2.0)
-    assert not worker.is_alive()
+    future = state.run_future
+    assert future is not None
+    future.result(timeout=30)
     assert state.node_errors == {}
 
     app._poll_run(state)
 
-    source = graph.nodes[0]
     assert state.node_errors[source.file_id] == {
-        "kind": "stand_in_failure",
-        "message": "Stand-in failure requested by PDF source path.",
+        "kind": "SourceProblem",
+        "message": f"Source changed: '{ROOT / 'examples' / 'sample.pdf'}' does not match its pinned SHA-256",
     }
     assert state.canvas.node_errors[source.file_id] == state.node_errors[source.file_id]
 
@@ -403,22 +632,20 @@ def test_collapse_all_and_expand_all_only_change_collapse_state():
 
 
 def test_new_run_replaces_results_clears_stale_and_preserves_collapse_choice():
-    state = _completed_state()
+    state = state_with_saved_example()
     node_id = state.canvas.graph.nodes[0].file_id
     state.canvas.collapsed_node_ids.add(node_id)
     state.canvas.stale_node_ids.add(node_id)
     state.node_outputs[node_id] = {"old": "result"}
+    state.source_documents["old-sha"] = {"data": b"old"}
 
     app._start_run(state)
 
     assert state.node_outputs == {}
+    assert state.source_documents == {}
     assert state.canvas.stale_node_ids == set()
     assert state.canvas.collapsed_node_ids == {node_id}
-    worker = state.run_thread
-    assert worker is not None
-    worker.join(timeout=2.0)
-    assert not worker.is_alive()
-    app._poll_run(state)
+    finish_run(state)
 
 
 def test_new_and_open_start_with_empty_results_and_collapse_choices():
@@ -437,11 +664,13 @@ def test_new_and_open_start_with_empty_results_and_collapse_choices():
     assert state.canvas.collapsed_node_ids == set()
 
     state.node_outputs[node_id] = {"old": "result"}
+    state.source_documents = {"old-sha": {"data": b"old"}}
     state.canvas.node_outputs[node_id] = {"old": "result"}
     state.canvas.collapsed_node_ids.add(node_id)
     app._replace_graph(state, adapter.initial_graph(), Path("opened.interact"))
 
     assert state.node_outputs == {}
+    assert state.source_documents == {}
     assert state.canvas.stale_node_ids == set()
     assert state.canvas.collapsed_node_ids == set()
 

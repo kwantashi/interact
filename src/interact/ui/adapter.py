@@ -9,8 +9,9 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from interact.engine import run_graph as engine_run_graph
 from interact.format import graph_from_data, graph_to_data, save_graph as save_engine_graph
 from interact.model import Graph as EngineGraph, PortSpec as EnginePortSpec
 from interact.registry import DEFAULT_REGISTRY
@@ -141,19 +142,25 @@ def missing_inputs(graph: Graph) -> list[str]:
 
 def run_graph(
     graph: Graph,
-    on_event: Any = None,
+    recipe_path: str | Path,
+    on_event: Callable[[dict[str, str]], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
-    from interact.ui.runner import run
+    engine_graph = graph_from_data(graph_to_document(graph))
 
-    if supports_cancel():
-        return run(graph, on_event=on_event, cancel=cancel)
-    return run(graph, on_event=on_event)
+    def emit(event: dict[str, str]) -> None:
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:
+                return
 
-
-def supports_cancel() -> bool:
-    """Whether the active runner implementation supports cancellation."""
-    return True
+    return engine_run_graph(
+        engine_graph,
+        recipe_path=recipe_path,
+        on_event=emit if on_event is not None else None,
+        cancel=cancel,
+    )
 
 
 class Graph:

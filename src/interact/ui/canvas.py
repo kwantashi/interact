@@ -60,7 +60,7 @@ class CanvasState:
     on_semantic_change: Callable[[set[str], set[str], adapter.Graph], None] | None = None
     on_position_change: Callable[[adapter.Graph], None] | None = None
     position_before_snapshot: adapter.Graph | None = None
-    input_disabled: bool = False
+    edits_disabled: bool = False
 
     def semantic_change(
         self,
@@ -205,7 +205,7 @@ def _draw_port_row(
 
 
 def preview_lines(value: Any) -> list[str]:
-    """Format stand-in output for display without exposing document bytes."""
+    """Format engine output for display without exposing document bytes."""
     if isinstance(value, dict) and value.get("kind") == "image_group":
         return ["Image group"] + _image_lines(value.get("images", []))
     if isinstance(value, dict) and isinstance(value.get("data"), bytes):
@@ -338,6 +338,11 @@ def _handle_new_links(state: CanvasState, before: adapter.Graph) -> None:
     if not ed.begin_create(theme.COLORS["accent"], theme.SIZES["link_thickness"]):
         return
     start_id, end_id = ed.PinId(), ed.PinId()
+    if state.edits_disabled:
+        if ed.query_new_link(start_id, end_id):
+            ed.reject_new_item(theme.COLORS["warning"], 2.0)
+        ed.end_create()
+        return
     if ed.query_new_link(start_id, end_id):
         start = state.graph.find_port(start_id.id()) if start_id else None
         end = state.graph.find_port(end_id.id()) if end_id else None
@@ -361,6 +366,15 @@ def _handle_new_links(state: CanvasState, before: adapter.Graph) -> None:
 
 def _handle_deletions(state: CanvasState, before: adapter.Graph) -> None:
     if not ed.begin_delete():
+        return
+    if state.edits_disabled:
+        link_id = ed.LinkId()
+        while ed.query_deleted_link(link_id):
+            ed.reject_deleted_item()
+        node_id = ed.NodeId()
+        while ed.query_deleted_node(node_id):
+            ed.reject_deleted_item()
+        ed.end_delete()
         return
     link_id = ed.LinkId()
     while ed.query_deleted_link(link_id):
@@ -391,6 +405,9 @@ def _handle_deletions(state: CanvasState, before: adapter.Graph) -> None:
 
 
 def _handle_context_menu(state: CanvasState, before: adapter.Graph) -> None:
+    if state.edits_disabled:
+        state.add_menu_open = False
+        return
     if state.add_menu_open:
         state.add_position = ed.screen_to_canvas(state.add_menu_position)
         imgui.set_next_window_pos(state.add_menu_position)
@@ -426,8 +443,6 @@ def draw_canvas(state: CanvasState, size: ImVec2) -> None:
     previous_editor = ed.get_current_editor()
     ed.set_current_editor(state.editor)
     ed.begin("##interact-node-canvas", size)
-    if state.input_disabled:
-        ed.disable_user_input_this_frame()
     screen_size = ed.get_screen_size()
     state.canvas_size = (screen_size.x, screen_size.y)
     for node in state.graph.nodes:
