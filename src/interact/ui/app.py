@@ -57,6 +57,8 @@ class AppState:
     run_failures: list[dict[str, Any]] = field(default_factory=list)
     run_warnings: list[str] = field(default_factory=list)
     run_message: str = ""
+    run_node_ids: set[str] = field(default_factory=set)
+    run_skipped_count: int = 0
     node_errors: dict[str, dict[str, str]] = field(default_factory=dict)
     undo_stack: list[GraphHistoryEntry] = field(default_factory=list)
     redo_stack: list[GraphHistoryEntry] = field(default_factory=list)
@@ -69,6 +71,7 @@ class AppState:
         self.saved_snapshot = adapter.graph_snapshot(self.canvas.graph)
         self.canvas.on_semantic_change = lambda affected, removed, before: self.record_history(before, affected, removed)
         self.canvas.on_position_change = lambda before: self.record_history(before, set())
+        self.canvas.on_run_to_node = lambda node_id: _start_run(self, node_id)
 
     def record_history(
         self,
@@ -131,6 +134,8 @@ class AppState:
         self.canvas.stale_node_ids.clear()
         self.run_message = ""
         self.run_refusal_message = ""
+        self.run_node_ids.clear()
+        self.run_skipped_count = 0
 
     @property
     def worker_alive(self) -> bool:
@@ -269,8 +274,9 @@ def _save(state: AppState, save_as: bool = False) -> None:
         return
     try:
         _save_to_path(state, state.current_path)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         state.error_message = str(error)
+        state.pending_action = ""
         return
 
 
@@ -293,39 +299,213 @@ def _continue_pending_action(state: AppState) -> None:
         hello_imgui.get_runner_params().app_shall_exit = True
 
 
-def _start_run(state: AppState) -> None:
+def _graph_subset(graph: adapter.Graph, file_ids: set[str]) -> adapter.Graph:
+    subset = copy.deepcopy(graph)
+    subset.nodes = [node for node in subset.nodes if node.file_id in file_ids]
+    node_by_port = {
+        port.id: node.file_id
+        for node in graph.nodes
+        for port in (*node.inputs, *node.outputs)
+    }
+    subset.links = [
+        link
+        for link in subset.links
+        if node_by_port.get(link.output_port_id) in file_ids
+        and node_by_port.get(link.input_port_id) in file_ids
+    ]
+    return subset
+
+
+def _node_label(node: adapter.Node) -> str:
+    return node.name or node.type_name
+
+
+def _node_incomplete_reasons(
+    state: AppState,
+    graph: adapter.Graph,
+    node: adapter.Node,
+) -> list[str]:
+    label = _node_label(node)
+    linked_input_ids = {link.input_port_id for link in graph.links}
+    reasons = [
+        f"{label}.{port.name}: required input is not connected"
+        for port in node.inputs
+        if port.id not in linked_input_ids
+    ]
+
+    params = node.params if isinstance(node.params, dict) else {}
+    if node.type_name == "pdf_source":
+        path = params.get("path")
+        if isinstance(path, str) and not path.strip():
+            reasons.append(f"{label}: PDF path is empty")
+        elif isinstance(path, str) and state.current_path is None and not os.path.isabs(path):
+            reasons.append(f"{label}: relative PDF path requires a saved recipe")
+    elif node.type_name == "library_source":
+        entry_id = params.get("entry_id")
+        if isinstance(entry_id, str) and not entry_id.strip():
+            reasons.append(f"{label}: library entry is empty")
+
+    node_graph = _graph_subset(graph, {node.file_id})
+    try:
+        validation_errors = validate_graph(
+            graph_from_data(adapter.graph_to_document(node_graph)),
+            allow_unconnected=True,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        validation_errors = [str(error)]
+    if validation_errors:
+        reasons.append(f"{label}: invalid params ({'; '.join(validation_errors)})")
+    return reasons
+
+
+def _linked_sources_by_node(graph: adapter.Graph) -> dict[str, set[str]]:
+    node_by_port = {
+        port.id: node.file_id
+        for node in graph.nodes
+        for port in (*node.inputs, *node.outputs)
+    }
+    sources: dict[str, set[str]] = {node.file_id: set() for node in graph.nodes}
+    for link in graph.links:
+        source_id = node_by_port.get(link.output_port_id)
+        target_id = node_by_port.get(link.input_port_id)
+        if source_id is not None and target_id in sources:
+            sources[target_id].add(source_id)
+    return sources
+
+
+def _upstream_node_ids(graph: adapter.Graph, target_node_id: int) -> set[str]:
+    target = graph.find_node(target_node_id)
+    if target is None:
+        return set()
+    sources = _linked_sources_by_node(graph)
+    included = {target.file_id}
+    pending = [target.file_id]
+    while pending:
+        current = pending.pop()
+        for source_id in sources[current] - included:
+            included.add(source_id)
+            pending.append(source_id)
+    return included
+
+
+def _format_skipped_reasons(
+    graph: adapter.Graph,
+    skipped_ids: set[str],
+    local_reasons: dict[str, list[str]],
+    sources_by_node: dict[str, set[str]],
+) -> str:
+    nodes = {node.file_id: node for node in graph.nodes}
+    details = []
+    for node in graph.nodes:
+        if node.file_id not in skipped_ids:
+            continue
+        reasons = local_reasons.get(node.file_id, [])
+        if reasons:
+            details.extend(reasons)
+            continue
+        blockers = [
+            _node_label(nodes[source_id])
+            for source_id in sources_by_node[node.file_id]
+            if source_id in skipped_ids and source_id in nodes
+        ]
+        if blockers:
+            details.append(
+                f"{_node_label(node)}: depends on unfinished node(s) "
+                + ", ".join(blockers)
+            )
+    return "; ".join(details) or "the graph is empty"
+
+
+def _start_run(state: AppState, target_node_id: int | None = None) -> None:
     if state.run_active or state.worker_alive:
         return
 
     state.run_refusal_message = ""
-    missing = adapter.missing_inputs(state.canvas.graph)
-    if missing:
-        state.run_refusal_message = "Connect required inputs: " + ", ".join(missing)
-        return
+    state.run_skipped_count = 0
+    graph = state.canvas.graph
+    local_reasons = {
+        node.file_id: _node_incomplete_reasons(state, graph, node)
+        for node in graph.nodes
+    }
+    sources_by_node = _linked_sources_by_node(graph)
 
-    engine_graph = graph_from_data(adapter.graph_to_document(state.canvas.graph))
-    errors = validate_graph(engine_graph)
-    if errors:
-        state.run_refusal_message = "\n".join(errors)
-        return
-
-    pdf_sources = [
-        node for node in state.canvas.graph.nodes if node.type_name == "pdf_source"
-    ]
-    if any(not node.params.get("path", "").strip() for node in pdf_sources):
-        state.run_refusal_message = "Choose a PDF path for every PDF source before running."
-        return
-
-    if state.current_path is None:
-        if any(
-            not os.path.isabs(node.params["path"])
-            for node in pdf_sources
-        ):
-            state.run_refusal_message = "Save the recipe first, or choose a full path."
+    if target_node_id is not None:
+        run_node_ids = _upstream_node_ids(graph, target_node_id)
+        if not run_node_ids:
+            state.run_refusal_message = "Run to here refused: the selected node no longer exists."
+            return
+        incomplete_ids = {
+            file_id for file_id in run_node_ids if local_reasons.get(file_id)
+        }
+        if incomplete_ids:
+            details = _format_skipped_reasons(
+                graph, incomplete_ids, local_reasons, sources_by_node
+            )
+            target = graph.find_node(target_node_id)
+            state.run_refusal_message = (
+                f"Run to here refused for {_node_label(target)}: {details}"
+                if target is not None
+                else f"Run to here refused: {details}"
+            )
+            return
+        skipped_ids: set[str] = set()
+    else:
+        run_node_ids = {
+            node.file_id
+            for node in graph.nodes
+            if not local_reasons.get(node.file_id)
+        }
+        changed = True
+        while changed:
+            changed = False
+            for node in graph.nodes:
+                file_id = node.file_id
+                if file_id in run_node_ids and not sources_by_node[file_id].issubset(run_node_ids):
+                    run_node_ids.remove(file_id)
+                    changed = True
+        skipped_ids = {node.file_id for node in graph.nodes} - run_node_ids
+        if not run_node_ids:
+            for file_id in skipped_ids:
+                state.canvas.node_states[file_id] = "skipped"
+            details = _format_skipped_reasons(
+                graph, skipped_ids, local_reasons, sources_by_node
+            )
+            state.run_refusal_message = (
+                f"No nodes can run ({len(skipped_ids)} skipped): {details}"
+            )
             return
 
-    state.reset_run_results()
-    graph_snapshot = copy.deepcopy(state.canvas.graph)
+    graph_snapshot = _graph_subset(graph, run_node_ids)
+    try:
+        errors = validate_graph(
+            graph_from_data(adapter.graph_to_document(graph_snapshot))
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        errors = [str(error)]
+    if errors:
+        prefix = "Run to here refused" if target_node_id is not None else "Run refused"
+        state.run_refusal_message = f"{prefix}: " + "\n".join(errors)
+        if target_node_id is None:
+            for file_id in skipped_ids:
+                state.canvas.node_states[file_id] = "skipped"
+        return
+
+    for file_id in skipped_ids:
+        state.canvas.node_states[file_id] = "skipped"
+    for file_id in run_node_ids:
+        state.canvas.node_states.pop(file_id, None)
+        state.node_errors.pop(file_id, None)
+        state.canvas.stale_node_ids.discard(file_id)
+    state.canvas.node_errors = state.node_errors
+    state.run_failures = [
+        failure
+        for failure in state.run_failures
+        if failure.get("node_id") not in run_node_ids
+    ]
+    state.run_node_ids = set(run_node_ids)
+    state.run_skipped_count = len(skipped_ids)
+    state.run_message = ""
+
     cancel_event = threading.Event()
     state.cancel_event = cancel_event
     state.run_active = True
@@ -403,6 +583,13 @@ def invalidate_results_from(
     state.canvas.stale_node_ids.update(stale - removed)
 
 
+def _append_skipped_count(message: str, skipped_count: int) -> str:
+    if skipped_count == 0:
+        return message
+    noun = "node" if skipped_count == 1 else "nodes"
+    return f"{message} {skipped_count} {noun} skipped."
+
+
 def _poll_run(state: AppState) -> None:
     while True:
         try:
@@ -427,11 +614,11 @@ def _poll_run(state: AppState) -> None:
                     "message": str(payload.get("message", "Node failed.")),
                 }
         else:
-            state.node_outputs = payload["node_outputs"]
+            state.node_outputs.update(payload["node_outputs"])
             state.canvas.node_outputs = state.node_outputs
-            state.source_documents = payload.get("source_documents", {})
-            state.run_failures = payload["failures"]
-            state.run_warnings = payload.get("warnings", [])
+            state.source_documents.update(payload.get("source_documents", {}))
+            state.run_failures.extend(payload["failures"])
+            state.run_warnings.extend(payload.get("warnings", []))
             for failure in payload["failures"]:
                 failed_node_id = failure.get("node_id")
                 if failed_node_id is not None:
@@ -443,13 +630,23 @@ def _poll_run(state: AppState) -> None:
             state.run_active = False
             state.cancel_event = None
             if payload["cancelled"]:
-                state.run_message = "Run cancelled."
+                state.run_message = _append_skipped_count(
+                    "Run cancelled.", state.run_skipped_count
+                )
             elif payload["failures"]:
-                state.run_message = payload["failures"][0].get(
-                    "message", payload["failures"][0].get("error", "Run failed.")
+                state.run_message = _append_skipped_count(
+                    payload["failures"][0].get(
+                        "message", payload["failures"][0].get("error", "Run failed.")
+                    ),
+                    state.run_skipped_count,
                 )
             else:
-                state.run_message = "Run complete. Outputs are ready."
+                state.run_message = _append_skipped_count(
+                    "Run complete. Outputs are ready.",
+                    state.run_skipped_count,
+                )
+            state.run_node_ids.clear()
+            state.run_skipped_count = 0
     if state.run_future is not None and state.run_future.done():
         state.run_future = None
 
@@ -529,12 +726,14 @@ def _poll_dialogs(state: AppState) -> None:
                 state.error_message = (
                     f"{final_path.name} already exists. Choose it in the list to replace it."
                 )
+                state.pending_action = ""
                 return
             path = str(final_path)
             try:
                 _save_to_path(state, Path(path))
-            except ValueError as error:
+            except (OSError, ValueError) as error:
                 state.error_message = str(error)
+                state.pending_action = ""
             else:
                 if state.pending_action:
                     _continue_pending_action(state)
@@ -741,11 +940,11 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
         if node.type_name == "pdf_source":
             changed, params["path"] = text_field("PDF path", params.get("path", ""))
             params_edited |= changed
+            if imgui.button("Choose PDF..."):
+                state.pdf_dialog = win_dialogs.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
             changed, sha256 = text_field("SHA-256", params.get("sha256") or "")
             params["sha256"] = sha256 or None
             params_edited |= changed
-            if imgui.button("Choose PDF..."):
-                state.pdf_dialog = win_dialogs.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
         elif node.type_name == "library_source":
             changed, params["entry_id"] = text_field("Entry ID", params.get("entry_id", ""))
             params_edited |= changed
@@ -847,6 +1046,10 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
             imgui.text_colored(theme.COLORS["muted"], "This node has no outputs.")
         else:
             imgui.text_colored(theme.COLORS["muted"], "Run the graph to generate output.")
+        imgui.begin_disabled(state.run_active or state.worker_alive)
+        if imgui.button("Run to here"):
+            _start_run(state, node.id)
+        imgui.end_disabled()
     else:
         imgui.text_colored(theme.COLORS["muted"], "Select a node to edit its properties.")
     imgui.end_child()

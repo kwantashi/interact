@@ -24,6 +24,36 @@ def state_with_saved_example():
     return state
 
 
+def state_with_two_chains():
+    graph = adapter.Graph.empty()
+    source_a = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        name="Text PDF",
+        params={"path": "sample.pdf", "sha256": None},
+    )
+    extract_a = graph.add_node("extract_text", (1.0, 0.0), name="Text extract")
+    viewer = graph.add_node("viewer", (2.0, 0.0), name="Text viewer")
+    source_b = graph.add_node(
+        "pdf_source",
+        (0.0, 1.0),
+        name="Image PDF",
+        params={"path": "images.pdf", "sha256": None},
+    )
+    extract_b = graph.add_node("extract_images", (1.0, 1.0), name="Image extract")
+    gallery = graph.add_node("gallery", (2.0, 1.0), name="Image gallery")
+    graph.connect(source_a.outputs[0], extract_a.inputs[0])
+    graph.connect(extract_a.outputs[0], viewer.inputs[0])
+    graph.connect(source_b.outputs[0], extract_b.inputs[0])
+    graph.connect(extract_b.outputs[0], gallery.inputs[0])
+
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.current_path = ROOT / "examples" / "valid.interact"
+    state.saved_snapshot = adapter.graph_snapshot(graph)
+    return state, (source_a, extract_a, viewer, source_b, extract_b, gallery)
+
+
 def finish_run(state):
     future = state.run_future
     assert future is not None
@@ -65,6 +95,7 @@ def test_save_as_refuses_appended_name_when_it_already_exists(tmp_path, monkeypa
             return str(selected_path)
 
     state.save_dialog = SaveDialog()
+    state.pending_action = "open"
     monkeypatch.setattr(
         app,
         "_save_to_path",
@@ -76,6 +107,7 @@ def test_save_as_refuses_appended_name_when_it_already_exists(tmp_path, monkeypa
     assert state.error_message == (
         "merge.pdf.interact already exists. Choose it in the list to replace it."
     )
+    assert state.pending_action == ""
     assert final_path.read_text(encoding="utf-8") == "existing recipe"
 
 
@@ -103,6 +135,22 @@ def test_save_as_keeps_user_selected_interact_name(tmp_path, monkeypatch):
 
     assert saved_paths == [selected_path]
     assert state.error_message == ""
+
+
+def test_failed_save_clears_pending_action(monkeypatch):
+    state = app.AppState()
+    state.current_path = VALID_RECIPE
+    state.pending_action = "open"
+
+    def fail_save(*_args):
+        raise OSError("disk is full")
+
+    monkeypatch.setattr(app, "_save_to_path", fail_save)
+
+    app._save(state)
+
+    assert state.pending_action == ""
+    assert state.error_message == "disk is full"
 
 
 def test_save_as_makes_relative_pdf_paths_absolute_and_updates_history(tmp_path):
@@ -561,10 +609,10 @@ def test_refusal_message_precedes_stale_status_and_clears_on_graph_edit():
 
     app._start_run(state)
 
-    message = "Save the recipe first, or choose a full path."
-    assert state.run_refusal_message == message
+    assert state.run_refusal_message.startswith("No nodes can run (")
+    assert "Source: relative PDF path requires a saved recipe" in state.run_refusal_message
     assert state.canvas.stale_node_ids == {"old-result"}
-    assert app.status_text(state) == message
+    assert app.status_text(state) == state.run_refusal_message
 
     before = copy.deepcopy(state.canvas.graph)
     state.canvas.graph.nodes[0].name = "Edited source"
@@ -599,6 +647,7 @@ def test_run_action_names_missing_inputs_without_starting_worker():
     app._start_run(state)
 
     assert state.run_future is None
+    assert state.run_refusal_message.startswith("No nodes can run (")
     assert f"{node.name}.document" in state.run_refusal_message
     assert state.node_outputs == previous_outputs
     assert state.source_documents == {"old-sha": {"data": b"retained"}}
@@ -607,13 +656,13 @@ def test_run_action_names_missing_inputs_without_starting_worker():
 @pytest.mark.parametrize(
     ("refusal", "expected_message"),
     [
-        ("missing", "Connect required inputs:"),
-        ("invalid", "unknown param"),
-        ("empty_path", "Choose a PDF path"),
-        ("unsaved_relative", "Save the recipe first, or choose a full path."),
+        ("empty_path", "PDF path is empty"),
+        ("unsaved_relative", "relative PDF path requires a saved recipe"),
     ],
 )
-def test_run_refusals_preserve_previous_results(refusal, expected_message):
+def test_no_runnable_nodes_refuse_without_changing_previous_results(
+    refusal, expected_message
+):
     state = state_with_saved_example()
     graph = state.canvas.graph
     if refusal == "missing":
@@ -641,7 +690,340 @@ def test_run_refusals_preserve_previous_results(refusal, expected_message):
     assert state.node_outputs == previous_outputs
     assert state.canvas.node_outputs == previous_outputs
     assert state.source_documents == previous_documents
-    assert state.canvas.node_states == previous_states
+    assert state.canvas.node_states["old"] == "done"
+    assert {
+        node.file_id
+        for node in graph.nodes
+        if state.canvas.node_states[node.file_id] == "skipped"
+    } == {node.file_id for node in graph.nodes}
+
+
+@pytest.mark.parametrize(
+    ("unfinished", "expected_run_indexes", "expected_skipped_indexes"),
+    [
+        ("missing", {0, 1}, {2}),
+        ("invalid", {0}, {1, 2}),
+    ],
+)
+def test_f5_runs_complete_prefix_and_skips_unfinished_node_and_dependents(
+    unfinished, expected_run_indexes, expected_skipped_indexes
+):
+    state = state_with_saved_example()
+    graph = state.canvas.graph
+    if unfinished == "missing":
+        graph.remove_link(graph.links[-1].id)
+    else:
+        graph.nodes[1].params["unexpected"] = True
+
+    original_outputs = {
+        node.file_id: {"previous": node.name}
+        for node in graph.nodes
+    }
+    old_errors = {
+        graph.nodes[index].file_id: {"kind": "previous", "message": "old error"}
+        for index in expected_skipped_indexes
+    }
+    old_stale = {graph.nodes[index].file_id for index in expected_skipped_indexes}
+    state.node_outputs = original_outputs.copy()
+    state.canvas.node_outputs = state.node_outputs
+    state.source_documents = {"old-sha": {"data": b"old"}}
+    state.node_errors = old_errors.copy()
+    state.canvas.node_errors = state.node_errors
+    state.canvas.stale_node_ids = old_stale.copy()
+
+    app._start_run(state)
+    finish_run(state)
+
+    expected_run_ids = {graph.nodes[index].file_id for index in expected_run_indexes}
+    expected_skipped_ids = {graph.nodes[index].file_id for index in expected_skipped_indexes}
+    assert expected_run_ids.issubset(state.node_outputs)
+    assert all(state.node_outputs[node_id] != original_outputs[node_id] for node_id in expected_run_ids)
+    assert all(state.node_outputs[node_id] == original_outputs[node_id] for node_id in expected_skipped_ids)
+    assert {node_id: state.node_errors[node_id] for node_id in expected_skipped_ids} == old_errors
+    assert state.canvas.stale_node_ids == old_stale
+    assert {node_id for node_id, status in state.canvas.node_states.items() if status == "skipped"} == expected_skipped_ids
+    skipped_count = len(expected_skipped_indexes)
+    skipped_noun = "node" if skipped_count == 1 else "nodes"
+    assert f"{skipped_count} {skipped_noun} skipped" in state.run_message
+    assert state.source_documents["old-sha"] == {"data": b"old"}
+
+
+def test_full_run_keeps_independent_chain_when_another_chain_is_unfinished():
+    state, nodes = state_with_two_chains()
+    source_a, extract_a, viewer, source_b, extract_b, gallery = nodes
+    source_b.params["path"] = ""
+    state.node_outputs = {source_b.file_id: {"previous": "result"}}
+    state.canvas.node_outputs = state.node_outputs
+    state.node_errors = {
+        source_b.file_id: {"kind": "previous", "message": "keep"}
+    }
+    state.canvas.node_errors = state.node_errors
+    state.canvas.stale_node_ids.add(gallery.file_id)
+    state.source_documents = {"old-sha": {"data": b"old"}}
+
+    app._start_run(state)
+    finish_run(state)
+
+    good_ids = {source_a.file_id, extract_a.file_id, viewer.file_id}
+    skipped_ids = {source_b.file_id, extract_b.file_id, gallery.file_id}
+    assert good_ids.issubset(state.node_outputs)
+    assert state.node_outputs[source_b.file_id] == {"previous": "result"}
+    assert state.node_errors[source_b.file_id] == {"kind": "previous", "message": "keep"}
+    assert state.canvas.stale_node_ids == {gallery.file_id}
+    assert all(state.canvas.node_states[node_id] == "skipped" for node_id in skipped_ids)
+    assert "3 nodes skipped" in state.run_message
+    assert state.source_documents["old-sha"] == {"data": b"old"}
+
+
+def test_run_to_here_executes_only_target_ancestors_despite_unfinished_other_chain():
+    state, nodes = state_with_two_chains()
+    source_a, extract_a, viewer, source_b, extract_b, gallery = nodes
+    source_b.params["path"] = ""
+    state.node_outputs = {gallery.file_id: {"previous": "gallery"}}
+    state.canvas.node_outputs = state.node_outputs
+    state.canvas.stale_node_ids.add(gallery.file_id)
+
+    app._start_run(state, viewer.id)
+    finish_run(state)
+
+    assert set(state.node_outputs) == {
+        source_a.file_id,
+        extract_a.file_id,
+        viewer.file_id,
+        gallery.file_id,
+    }
+    assert state.canvas.node_states[source_a.file_id] == "done"
+    assert state.canvas.node_states[extract_a.file_id] == "done"
+    assert state.canvas.node_states[viewer.file_id] == "done"
+    assert gallery.file_id in state.canvas.stale_node_ids
+    assert state.canvas.node_states.get(gallery.file_id) is None
+    assert state.run_message == "Run complete. Outputs are ready."
+
+
+def test_run_to_here_refuses_and_names_unfinished_upstream_without_clearing_results():
+    state = state_with_saved_example()
+    graph = state.canvas.graph
+    source, _extract, viewer = graph.nodes
+    source.params["path"] = ""
+    state.node_outputs = {source.file_id: {"previous": "source"}}
+    state.canvas.node_outputs = state.node_outputs
+    state.source_documents = {"old-sha": {"data": b"old"}}
+    state.canvas.stale_node_ids.add(source.file_id)
+
+    app._start_run(state, viewer.id)
+
+    assert state.run_future is None
+    assert "Run to here refused for View" in state.run_refusal_message
+    assert "Source: PDF path is empty" in state.run_refusal_message
+    assert state.node_outputs[source.file_id] == {"previous": "source"}
+    assert state.source_documents == {"old-sha": {"data": b"old"}}
+    assert state.canvas.stale_node_ids == {source.file_id}
+
+
+def test_run_to_here_passes_only_upstream_nodes_and_preserves_link_order(monkeypatch):
+    graph = adapter.Graph.empty()
+    source_a = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        name="A",
+        params={"path": "a.pdf", "sha256": None},
+    )
+    extract_a = graph.add_node("extract_text", (1.0, 0.0), name="Extract A")
+    source_b = graph.add_node(
+        "pdf_source",
+        (0.0, 1.0),
+        name="B",
+        params={"path": "b.pdf", "sha256": None},
+    )
+    extract_b = graph.add_node("extract_text", (1.0, 1.0), name="Extract B")
+    merge = graph.add_node("merge", (2.0, 0.5), name="Merge")
+    graph.connect(source_a.outputs[0], extract_a.inputs[0])
+    graph.connect(source_b.outputs[0], extract_b.inputs[0])
+    graph.connect(extract_b.outputs[0], merge.inputs[0])
+    graph.connect(extract_a.outputs[0], merge.inputs[0])
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.current_path = VALID_RECIPE
+
+    captured = {}
+
+    def fake_run(run_graph, **_kwargs):
+        captured["graph"] = run_graph
+        return {
+            "node_outputs": {node.file_id: {"result": node.name} for node in run_graph.nodes},
+            "source_documents": {},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        }
+
+    monkeypatch.setattr(app.adapter, "run_graph", fake_run)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_run(state, merge.id)
+    finish_run(state)
+
+    assert [node.file_id for node in captured["graph"].nodes] == [
+        source_a.file_id,
+        extract_a.file_id,
+        source_b.file_id,
+        extract_b.file_id,
+        merge.file_id,
+    ]
+    assert [link.id for link in captured["graph"].links] == [
+        link.id for link in graph.links
+    ]
+
+
+def test_inspector_run_to_here_button_targets_selected_node(monkeypatch):
+    state = app.AppState()
+    node = state.canvas.graph.add_node("viewer", (0.0, 0.0))
+    state.selected_node_id = node.id
+    started = []
+    monkeypatch.setattr(
+        app.imgui,
+        "button",
+        lambda label, *_args: label == "Run to here",
+    )
+    monkeypatch.setattr(
+        app,
+        "_start_run",
+        lambda _state, target_id: started.append(target_id),
+    )
+
+    def gui():
+        app.imgui.begin("Inspector test")
+        if not started:
+            app._draw_inspector(state, 300.0, 500.0)
+        app.imgui.end()
+
+    testing.run(
+        gui_function=gui,
+        test_function=lambda _ctx: None,
+        window_title="Interact run-to-here inspector test",
+        window_size=(640, 480),
+    )
+
+    assert started == [node.id]
+
+
+@pytest.mark.parametrize("clicked_item", ["Run to here", "Delete node"])
+def test_node_context_menu_actions_keep_target_across_frames(monkeypatch, clicked_item):
+    graph = adapter.Graph.empty()
+    node = graph.add_node("viewer", (0.0, 0.0))
+    state = app.canvas.CanvasState(graph=graph)
+    started = []
+    deleted = []
+    menu_items = []
+    frame = 0
+
+    class NodeId:
+        def __init__(self, value=0):
+            self.value = value
+
+        def id(self):
+            return self.value
+
+    def show_node_context_menu(node_id):
+        if frame == 0:
+            node_id.value = node.id
+            return True
+        return False
+
+    def click_menu_item(label):
+        menu_items.append(label)
+        return frame == 1 and label == clicked_item
+
+    monkeypatch.setattr(app.canvas.ed, "NodeId", NodeId)
+    monkeypatch.setattr(app.canvas.ed, "show_background_context_menu", lambda: False)
+    monkeypatch.setattr(app.canvas.ed, "show_node_context_menu", show_node_context_menu)
+    monkeypatch.setattr(
+        app.canvas.ed,
+        "delete_node",
+        lambda node_id: deleted.append(node_id.id()),
+    )
+    monkeypatch.setattr(app.canvas.imgui, "open_popup", lambda *_args: None)
+    monkeypatch.setattr(
+        app.canvas.imgui,
+        "begin_popup",
+        lambda name: name == "Node actions",
+    )
+    monkeypatch.setattr(app.canvas.imgui, "menu_item_simple", click_menu_item)
+    monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
+    state.on_run_to_node = started.append
+
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+    frame = 1
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+
+    assert started == ([node.id] if clicked_item == "Run to here" else [])
+    assert deleted == ([node.id] if clicked_item == "Delete node" else [])
+    assert "Run to here" in menu_items
+    assert state.context_menu_node_id == node.id
+
+
+def test_node_context_menu_ignores_target_removed_before_action(monkeypatch):
+    graph = adapter.Graph.empty()
+    node = graph.add_node("viewer", (0.0, 0.0))
+    state = app.canvas.CanvasState(graph=graph)
+    actions = []
+    frame = 0
+
+    class NodeId:
+        def __init__(self, value=0):
+            self.value = value
+
+        def id(self):
+            return self.value
+
+    def show_node_context_menu(node_id):
+        if frame == 0:
+            node_id.value = node.id
+            return True
+        return False
+
+    monkeypatch.setattr(app.canvas.ed, "NodeId", NodeId)
+    monkeypatch.setattr(app.canvas.ed, "show_background_context_menu", lambda: False)
+    monkeypatch.setattr(app.canvas.ed, "show_node_context_menu", show_node_context_menu)
+    monkeypatch.setattr(app.canvas.ed, "delete_node", lambda *_args: actions.append("delete"))
+    monkeypatch.setattr(app.canvas.imgui, "open_popup", lambda *_args: None)
+    monkeypatch.setattr(
+        app.canvas.imgui,
+        "begin_popup",
+        lambda name: name == "Node actions",
+    )
+    monkeypatch.setattr(
+        app.canvas.imgui,
+        "menu_item_simple",
+        lambda label: frame == 1 and label in {"Run to here", "Delete node"},
+    )
+    monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
+    state.on_run_to_node = lambda _node_id: actions.append("run")
+
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+    graph.remove_node(node.id)
+    frame = 1
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+
+    assert actions == []
+
+
+def test_empty_library_entry_makes_node_unfinished():
+    state = app.AppState()
+    source = state.canvas.graph.add_node(
+        "library_source",
+        (0.0, 0.0),
+        name="Library",
+        params={"entry_id": "   ", "sha256": ""},
+    )
+    state.node_outputs[source.file_id] = {"previous": "document"}
+
+    app._start_run(state)
+
+    assert state.run_future is None
+    assert state.canvas.node_states[source.file_id] == "skipped"
+    assert "Library: library entry is empty" in state.run_refusal_message
+    assert state.node_outputs[source.file_id] == {"previous": "document"}
 
 
 def test_node_cancelled_event_and_cancelled_run_status_are_applied_on_gui_thread():
@@ -1012,21 +1394,28 @@ def test_collapse_all_and_expand_all_only_change_collapse_state():
     assert state.node_outputs == previous_outputs
 
 
-def test_new_run_replaces_results_clears_stale_and_preserves_collapse_choice():
+def test_run_to_here_merges_results_and_preserves_outside_state():
     state = state_with_saved_example()
-    node_id = state.canvas.graph.nodes[0].file_id
-    state.canvas.collapsed_node_ids.add(node_id)
-    state.canvas.stale_node_ids.add(node_id)
-    state.node_outputs[node_id] = {"old": "result"}
+    source, extract, viewer = state.canvas.graph.nodes
+    state.canvas.collapsed_node_ids.add(source.file_id)
+    state.canvas.stale_node_ids.update({source.file_id, extract.file_id, viewer.file_id})
+    state.node_outputs = {
+        source.file_id: {"old": "source"},
+        extract.file_id: {"old": "extract"},
+        viewer.file_id: {"old": "viewer"},
+    }
+    state.canvas.node_outputs = state.node_outputs
     state.source_documents["old-sha"] = {"data": b"old"}
 
-    app._start_run(state)
-
-    assert state.node_outputs == {}
-    assert state.source_documents == {}
-    assert state.canvas.stale_node_ids == set()
-    assert state.canvas.collapsed_node_ids == {node_id}
+    app._start_run(state, source.id)
     finish_run(state)
+
+    assert state.node_outputs[source.file_id]["document"]["data"]
+    assert state.node_outputs[extract.file_id] == {"old": "extract"}
+    assert state.node_outputs[viewer.file_id] == {"old": "viewer"}
+    assert state.source_documents["old-sha"] == {"data": b"old"}
+    assert state.canvas.stale_node_ids == {extract.file_id, viewer.file_id}
+    assert state.canvas.collapsed_node_ids == {source.file_id}
 
 
 def test_new_and_open_start_with_empty_results_and_collapse_choices():

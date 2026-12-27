@@ -45,6 +45,7 @@ class CanvasState:
     add_menu_open: bool = False
     add_menu_position: ImVec2 = field(default_factory=ImVec2)
     add_menu_search: str = ""
+    context_menu_node_id: int | None = None
     pending_error: str = ""
     fit_on_frame: int = 2
     frame: int = 0
@@ -59,6 +60,7 @@ class CanvasState:
     collapsed_node_ids: set[str] = field(default_factory=set)
     on_semantic_change: Callable[[set[str], set[str], adapter.Graph], None] | None = None
     on_position_change: Callable[[adapter.Graph], None] | None = None
+    on_run_to_node: Callable[[int], None] | None = None
     position_before_snapshot: adapter.Graph | None = None
     edits_disabled: bool = False
 
@@ -167,7 +169,14 @@ def _draw_header(state: CanvasState, node: adapter.Node, top_left: ImVec2, width
         imgui.get_color_u32(theme.COLORS["text"]),
         node.name or DISPLAY_TITLES[node.type_name],
     )
-    status = "stale" if node.file_id in state.stale_node_ids else state.node_states.get(node.file_id)
+    node_status = state.node_states.get(node.file_id)
+    status = (
+        "skipped"
+        if node_status == "skipped"
+        else "stale"
+        if node.file_id in state.stale_node_ids
+        else node_status
+    )
     if status:
         status_width = imgui.calc_text_size(status).x
         badge_min = top_left + ImVec2(width - status_width - 20.0, 5.0)
@@ -407,6 +416,7 @@ def _handle_deletions(state: CanvasState, before: adapter.Graph) -> None:
 def _handle_context_menu(state: CanvasState, before: adapter.Graph) -> None:
     if state.edits_disabled:
         state.add_menu_open = False
+        state.context_menu_node_id = None
         return
     if state.add_menu_open:
         state.add_position = ed.screen_to_canvas(state.add_menu_position)
@@ -430,11 +440,29 @@ def _handle_context_menu(state: CanvasState, before: adapter.Graph) -> None:
 
     node_id = ed.NodeId()
     if ed.show_node_context_menu(node_id):
+        candidate_id = node_id.id()
+        state.context_menu_node_id = (
+            candidate_id if state.graph.find_node(candidate_id) is not None else None
+        )
         imgui.open_popup("Node actions")
     if imgui.begin_popup("Node actions"):
-        if imgui.menu_item_simple("Delete node"):
-            ed.delete_node(node_id)
+        context_node_id = state.context_menu_node_id
+        context_node = (
+            state.graph.find_node(context_node_id)
+            if context_node_id is not None
+            else None
+        )
+        if (
+            imgui.menu_item_simple("Run to here")
+            and context_node is not None
+            and state.on_run_to_node is not None
+        ):
+            state.on_run_to_node(context_node.id)
+        if imgui.menu_item_simple("Delete node") and context_node is not None:
+            ed.delete_node(ed.NodeId(context_node.id))
         imgui.end_popup()
+    else:
+        state.context_menu_node_id = None
 
 
 def draw_canvas(state: CanvasState, size: ImVec2) -> None:
