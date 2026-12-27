@@ -14,6 +14,21 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
+## Desktop app
+
+Install the optional UI dependency and launch the app:
+
+```powershell
+python -m pip install -e ".[ui]"
+interact-ui
+```
+
+The desktop app can open and save `.interact` graphs, edit nodes, use **Run** to
+execute complete eligible nodes, and use **Run to here** to execute a selected
+node and its upstream dependencies. **Cancel** stops an active run or
+thumbnail rendering. Previews include extracted text and image thumbnails.
+Export is currently available through the CLI only.
+
 ## Validate and run a recipe
 
 ```powershell

@@ -19,7 +19,7 @@ from imgui_bundle import (
     ImVec2,
 )
 
-from interact import cache
+from interact import cache, thumbnails
 from interact.errors import InvalidGraphError
 from interact.format import graph_from_data
 from interact.validate import validate_graph
@@ -49,6 +49,7 @@ class AppState:
     show_unsaved_prompt: bool = False
     error_message: str = ""
     run_future: Future[None] | None = None
+    thumbnail_future: Future[None] | None = None
     cancel_event: threading.Event | None = None
     run_events: queue.Queue[tuple[str, Any]] = field(default_factory=queue.Queue)
     run_active: bool = False
@@ -59,6 +60,13 @@ class AppState:
     run_message: str = ""
     run_node_ids: set[str] = field(default_factory=set)
     run_skipped_count: int = 0
+    thumbnail_active: bool = False
+    thumbnail_cancel_event: threading.Event | None = None
+    thumbnail_batch_id: int | None = None
+    thumbnail_batch_sequence: int = 0
+    thumbnail_inspector_node_id: int | None = None
+    thumbnail_error: str = ""
+    free_image_cache_pending: bool = False
     node_errors: dict[str, dict[str, str]] = field(default_factory=dict)
     undo_stack: list[GraphHistoryEntry] = field(default_factory=list)
     redo_stack: list[GraphHistoryEntry] = field(default_factory=list)
@@ -123,8 +131,10 @@ class AppState:
         self.restore_history(entry.after, entry.affected_node_ids)
 
     def reset_run_results(self) -> None:
+        _cancel_thumbnail_batch(self)
         self.node_outputs.clear()
         self.source_documents.clear()
+        self.canvas.thumbnail_pngs.clear()
         self.run_failures.clear()
         self.run_warnings.clear()
         self.node_errors.clear()
@@ -136,6 +146,9 @@ class AppState:
         self.run_refusal_message = ""
         self.run_node_ids.clear()
         self.run_skipped_count = 0
+        self.thumbnail_error = ""
+        self.thumbnail_inspector_node_id = None
+        self.free_image_cache_pending = True
 
     @property
     def worker_alive(self) -> bool:
@@ -179,7 +192,7 @@ def _toolbar(state: AppState) -> None:
         state.canvas.set_all_previews_collapsed(False)
     imgui.end_disabled()
     imgui.same_line()
-    if state.run_active or state.worker_alive:
+    if state.run_active or state.worker_alive or state.thumbnail_active:
         can_cancel = state.cancel_event is not None and not state.cancel_event.is_set()
         imgui.begin_disabled(not can_cancel)
         if imgui.button("Cancel" if can_cancel else "Cancelling..."):
@@ -284,8 +297,10 @@ def _continue_pending_action(state: AppState) -> None:
     action = state.pending_action
     state.pending_action = ""
     if action == "new":
+        _cancel_thumbnail_batch(state)
         _replace_graph(state, adapter.Graph.empty(), None)
     elif action == "open":
+        _cancel_thumbnail_batch(state)
         state.open_dialog = win_dialogs.open_file(
             "Open Interact file", filters=["Interact files", "*.interact"]
         )
@@ -294,6 +309,7 @@ def _continue_pending_action(state: AppState) -> None:
     elif action == "save_as":
         _save(state, save_as=True)
     elif action == "close":
+        _cancel_thumbnail_batch(state)
         if state.cancel_event is not None:
             state.cancel_event.set()
         hello_imgui.get_runner_params().app_shall_exit = True
@@ -420,6 +436,8 @@ def _start_run(state: AppState, target_node_id: int | None = None) -> None:
     if state.run_active or state.worker_alive:
         return
 
+    _cancel_thumbnail_batch(state)
+    state.thumbnail_error = ""
     state.run_refusal_message = ""
     state.run_skipped_count = 0
     graph = state.canvas.graph
@@ -590,6 +608,109 @@ def _append_skipped_count(message: str, skipped_count: int) -> str:
     return f"{message} {skipped_count} {noun} skipped."
 
 
+def _cancel_thumbnail_batch(state: AppState) -> None:
+    cancel_event = state.thumbnail_cancel_event
+    if cancel_event is not None:
+        cancel_event.set()
+        if state.cancel_event is cancel_event:
+            state.cancel_event = None
+    state.thumbnail_active = False
+    state.thumbnail_cancel_event = None
+    state.thumbnail_batch_id = None
+    state.thumbnail_inspector_node_id = state.selected_node_id
+
+
+def _thumbnail_references_to_render(
+    state: AppState,
+) -> tuple[list[dict[str, Any]], list[canvas.ImageReferenceKey]]:
+    references: list[dict[str, Any]] = []
+    keys: list[canvas.ImageReferenceKey] = []
+    seen = set(state.canvas.thumbnail_pngs)
+    for node in state.canvas.graph.nodes:
+        preview = canvas.preview_for_node(state.canvas, node)
+        collection = canvas.image_collection_items(preview)
+        if collection is None:
+            continue
+        images, _ = collection
+        limit = 50 if node.id == state.selected_node_id else 12
+        for image in images[:limit]:
+            key = canvas.image_reference_key(image)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            references.append(image)
+            keys.append(key)
+    return references, keys
+
+
+def _request_thumbnail_rendering(state: AppState) -> None:
+    if (
+        state.run_active
+        or state.worker_alive
+        or state.thumbnail_active
+        or state.pending_action in {"new", "open", "close"}
+        or state.open_dialog is not None
+    ):
+        return
+    state.thumbnail_inspector_node_id = state.selected_node_id
+    references, keys = _thumbnail_references_to_render(state)
+    if not references:
+        return
+
+    source_documents = state.source_documents.copy()
+    cancel_event = threading.Event()
+    state.thumbnail_batch_sequence += 1
+    batch_id = state.thumbnail_batch_sequence
+    state.thumbnail_batch_id = batch_id
+    state.thumbnail_cancel_event = cancel_event
+    state.cancel_event = cancel_event
+    state.thumbnail_active = True
+    state.thumbnail_error = ""
+
+    def thumbnail_worker() -> None:
+        def enqueue_thumbnail(position: int, png_bytes: bytes) -> None:
+            if 0 <= position < len(keys):
+                state.run_events.put(
+                    ("thumbnail", (batch_id, keys[position], png_bytes))
+                )
+
+        cancelled = False
+        try:
+            rendered = thumbnails.render_thumbnails(
+                references,
+                source_documents,
+                enqueue_thumbnail,
+                cancel=cancel_event,
+            )
+            cancelled = not rendered
+        except Exception as error:
+            if not cancel_event.is_set():
+                state.run_events.put(
+                    ("thumbnail_error", (batch_id, str(error)))
+                )
+            else:
+                cancelled = True
+        finally:
+            cancelled = cancelled or cancel_event.is_set()
+            state.run_events.put(
+                ("thumbnail_complete", (batch_id, cancelled))
+            )
+
+    try:
+        state.thumbnail_future = _ENGINE_WORKER.submit(thumbnail_worker)
+    except RuntimeError as error:
+        state.thumbnail_active = False
+        state.thumbnail_batch_id = None
+        state.thumbnail_cancel_event = None
+        state.cancel_event = None
+        state.thumbnail_error = f"Thumbnail rendering failed: {error}"
+
+
+def _request_thumbnails_for_selection_change(state: AppState) -> None:
+    if state.selected_node_id != state.thumbnail_inspector_node_id:
+        _request_thumbnail_rendering(state)
+
+
 def _poll_run(state: AppState) -> None:
     while True:
         try:
@@ -613,7 +734,7 @@ def _poll_run(state: AppState) -> None:
                     "kind": str(payload.get("kind", "failure")),
                     "message": str(payload.get("message", "Node failed.")),
                 }
-        else:
+        elif kind == "complete":
             state.node_outputs.update(payload["node_outputs"])
             state.canvas.node_outputs = state.node_outputs
             state.source_documents.update(payload.get("source_documents", {}))
@@ -647,14 +768,49 @@ def _poll_run(state: AppState) -> None:
                 )
             state.run_node_ids.clear()
             state.run_skipped_count = 0
+            state.run_future = None
+            _request_thumbnail_rendering(state)
+        elif kind == "thumbnail":
+            batch_id, key, png_bytes = payload
+            cancel_event = state.thumbnail_cancel_event
+            if (
+                batch_id == state.thumbnail_batch_id
+                and state.thumbnail_active
+                and cancel_event is not None
+                and not cancel_event.is_set()
+            ):
+                state.canvas.thumbnail_pngs[key] = png_bytes
+        elif kind == "thumbnail_error":
+            batch_id, message = payload
+            if batch_id == state.thumbnail_batch_id:
+                state.thumbnail_error = f"Thumbnail rendering failed: {message}"
+        elif kind == "thumbnail_complete":
+            batch_id, cancelled = payload
+            if batch_id == state.thumbnail_batch_id:
+                state.thumbnail_active = False
+                state.thumbnail_batch_id = None
+                state.thumbnail_cancel_event = None
+                state.cancel_event = None
+                if cancelled:
+                    state.run_message = "Thumbnail rendering cancelled."
     if state.run_future is not None and state.run_future.done():
         state.run_future = None
+    if state.thumbnail_future is not None and state.thumbnail_future.done():
+        state.thumbnail_future = None
 
 
 def _request_cancel(state: AppState) -> None:
-    if state.cancel_event is not None and not state.cancel_event.is_set():
+    if state.run_active and state.cancel_event is not None and not state.cancel_event.is_set():
         state.cancel_event.set()
         state.run_message = "Cancelling... finishing the current node"
+    elif (
+        state.thumbnail_active
+        and state.thumbnail_cancel_event is not None
+        and not state.thumbnail_cancel_event.is_set()
+    ):
+        state.thumbnail_cancel_event.set()
+        state.thumbnail_inspector_node_id = state.selected_node_id
+        state.run_message = "Cancelling thumbnail rendering..."
 
 
 def _duplicate_selected(state: AppState) -> None:
@@ -671,6 +827,8 @@ def _duplicate_selected(state: AppState) -> None:
 def _request_action(state: AppState, action: str) -> None:
     if state.run_active or state.worker_alive:
         return
+    if action in {"new", "open"}:
+        _cancel_thumbnail_batch(state)
     if _file_dialog_open(state) and (
         action in {"new", "open", "save_as"}
         or (action == "save" and state.current_path is None)
@@ -1037,8 +1195,13 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
                     imgui.ChildFlags_.borders,
                     imgui.WindowFlags_.no_scrollbar | imgui.WindowFlags_.no_scroll_with_mouse,
                 )
-                for line in canvas.bounded_preview_lines(preview, 5, 72):
-                    imgui.text_wrapped(line)
+                if not canvas.draw_image_collection(
+                    preview,
+                    state.canvas.thumbnail_pngs,
+                    50,
+                ):
+                    for line in canvas.bounded_preview_lines(preview, 5, 72):
+                        imgui.text_wrapped(line)
                 imgui.end_child()
         elif failure:
             pass
@@ -1060,6 +1223,8 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
 def status_text(state: AppState) -> str:
     if state.error_message:
         return state.error_message
+    if state.thumbnail_error:
+        return state.thumbnail_error
     if state.run_refusal_message:
         return state.run_refusal_message
     if state.canvas.stale_node_ids:
@@ -1086,11 +1251,17 @@ def _draw_status(state: AppState) -> None:
 
 
 def _draw_shortcuts(state: AppState) -> None:
-    if imgui.is_any_item_active():
-        return
     if state.run_active or state.worker_alive:
         if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
             _request_cancel(state)
+        return
+    if state.thumbnail_active and imgui.shortcut(
+        imgui.Key.f5,
+        imgui.InputFlags_.route_global,
+    ):
+        _request_cancel(state)
+        return
+    if imgui.is_any_item_active():
         return
     for key, action in ((imgui.Key.n, "new"), (imgui.Key.o, "open"), (imgui.Key.s, "save")):
         if imgui.shortcut(imgui.Key.mod_ctrl | key, imgui.InputFlags_.route_global):
@@ -1107,11 +1278,7 @@ def _draw_shortcuts(state: AppState) -> None:
     if imgui.shortcut(imgui.Key.mod_ctrl | imgui.Key.y, imgui.InputFlags_.route_global):
         state.redo()
     if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
-        if state.run_active or state.worker_alive:
-            if state.cancel_event is not None:
-                state.cancel_event.set()
-        else:
-            _start_run(state)
+        _start_run(state)
 
 
 def _draw_ui(state: AppState) -> None:
@@ -1136,6 +1303,7 @@ def _draw_ui(state: AppState) -> None:
     else:
         state.selected_node_id = None
     ed.set_current_editor(previous_editor)
+    _request_thumbnails_for_selection_change(state)
 
     _draw_inspector(state, inspector_width, body_height)
     imgui.same_line(0.0, 0.0)
@@ -1150,6 +1318,7 @@ def _draw_ui(state: AppState) -> None:
 
 def _confirm_exit(state: AppState) -> bool:
     if not state.dirty:
+        _cancel_thumbnail_batch(state)
         if state.cancel_event is not None:
             state.cancel_event.set()
         return True
@@ -1159,6 +1328,9 @@ def _confirm_exit(state: AppState) -> bool:
 
 
 def draw_app(state: AppState) -> None:
+    if state.free_image_cache_pending:
+        hello_imgui.free_image_cache()
+        state.free_image_cache_pending = False
     if state.canvas.editor is None:
         theme.apply_imgui_style()
         _ensure_editor(state)
@@ -1175,6 +1347,7 @@ def main() -> None:
     try:
         immapp.run(runner_params=params)
     finally:
+        _cancel_thumbnail_batch(state)
         if state.cancel_event is not None:
             state.cancel_event.set()
         _ENGINE_WORKER.shutdown(wait=True)

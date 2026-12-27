@@ -54,6 +54,33 @@ def state_with_two_chains():
     return state, (source_a, extract_a, viewer, source_b, extract_b, gallery)
 
 
+def image_reference(source_hash: str, index: int) -> dict[str, object]:
+    return {
+        "source_sha256": source_hash,
+        "page_number": 1,
+        "index_on_page": index,
+        "pixel_size": {"width": 640, "height": 480},
+    }
+
+
+def image_pipeline_state():
+    graph = adapter.Graph.empty()
+    source = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        params={"path": str(ROOT / "examples" / "sample.pdf"), "sha256": None},
+    )
+    extract = graph.add_node("extract_images", (1.0, 0.0))
+    gallery = graph.add_node("gallery", (2.0, 0.0))
+    graph.connect(source.outputs[0], extract.inputs[0])
+    graph.connect(extract.outputs[0], gallery.inputs[0])
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.current_path = VALID_RECIPE
+    state.selected_node_id = extract.id
+    return state, source, extract, gallery
+
+
 def finish_run(state):
     future = state.run_future
     assert future is not None
@@ -312,6 +339,296 @@ def test_run_uses_single_worker_and_publishes_outputs_on_gui_poll():
     assert len(state.canvas.node_states) == 3
     assert all(status == "done" for status in state.canvas.node_states.values())
     assert state.run_message == "Run complete. Outputs are ready."
+
+
+def test_thumbnail_requests_are_unique_and_limited_by_preview_and_inspector_caps():
+    graph = adapter.Graph.empty()
+    inspector_node = graph.add_node("extract_images", (0.0, 0.0))
+    preview_node = graph.add_node("extract_images", (1.0, 0.0))
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.selected_node_id = inspector_node.id
+    inspector_images = [
+        image_reference("a" * 64, 1),
+        image_reference("a" * 64, 1),
+        *[image_reference("a" * 64, index) for index in range(2, 60)],
+    ]
+    preview_images = [
+        image_reference("b" * 64, index)
+        for index in range(1, 13)
+    ]
+    state.node_outputs = {
+        inspector_node.file_id: {"images": inspector_images},
+        preview_node.file_id: {"images": preview_images},
+    }
+    state.canvas.node_outputs = state.node_outputs
+
+    references, keys = app._thumbnail_references_to_render(state)
+
+    assert len(references) == 61
+    assert len(keys) == len(set(keys))
+    assert keys[:49] == [("a" * 64, 1, index) for index in range(1, 50)]
+    assert keys[49:] == [("b" * 64, 1, index) for index in range(1, 13)]
+
+
+def test_new_run_cancels_an_active_thumbnail_batch(monkeypatch):
+    state, _source, _extract, _gallery = image_pipeline_state()
+    previous_event = threading.Event()
+    state.thumbnail_active = True
+    state.thumbnail_cancel_event = previous_event
+    state.cancel_event = previous_event
+    state.thumbnail_batch_id = 1
+    monkeypatch.setattr(
+        app.adapter,
+        "run_graph",
+        lambda *_args, **_kwargs: {
+            "node_outputs": {},
+            "source_documents": {},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        },
+    )
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_run(state)
+
+    assert previous_event.is_set()
+    assert state.run_active
+    assert state.thumbnail_active is False
+    finish_run(state)
+
+
+def test_stale_image_results_keep_their_thumbnails():
+    state = app.AppState()
+    node = state.canvas.graph.add_node("extract_images", (0.0, 0.0))
+    key = ("a" * 64, 1, 1)
+    state.canvas.thumbnail_pngs[key] = b"stale png"
+
+    app.invalidate_results_from(state, {node.file_id})
+
+    assert node.file_id in state.canvas.stale_node_ids
+    assert state.canvas.thumbnail_pngs[key] == b"stale png"
+
+
+def test_thumbnails_render_on_engine_worker_without_blocking_editing(monkeypatch):
+    state, source, extract, gallery = image_pipeline_state()
+    reference = image_reference("a" * 64, 1)
+    source_document = {"sha256": "a" * 64, "data": b"pdf"}
+    engine_threads = []
+    render_threads = []
+    render_started = threading.Event()
+    release_render = threading.Event()
+
+    def fake_engine(_graph, **_kwargs):
+        engine_threads.append(threading.get_ident())
+        return {
+            "node_outputs": {
+                source.file_id: {"document": source_document},
+                extract.file_id: {"images": [reference, reference]},
+                gallery.file_id: {},
+            },
+            "source_documents": {"a" * 64: source_document},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        }
+
+    def fake_render(references, source_documents, on_thumbnail, *, cancel):
+        render_threads.append(threading.get_ident())
+        assert references == [reference]
+        assert source_documents == {"a" * 64: source_document}
+        render_started.set()
+        assert release_render.wait(timeout=10)
+        on_thumbnail(0, b"png bytes")
+        return True
+
+    monkeypatch.setattr(app.adapter, "run_graph", fake_engine)
+    monkeypatch.setattr(app.thumbnails, "render_thumbnails", fake_render)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_run(state)
+    finish_run(state)
+    try:
+        assert render_started.wait(timeout=10)
+        assert state.thumbnail_active
+        assert not state.run_active
+        assert not state.worker_alive
+        assert state.node_outputs[extract.file_id]["images"] == [reference, reference]
+        assert state.source_documents == {"a" * 64: source_document}
+    finally:
+        release_render.set()
+    assert state.thumbnail_future is not None
+    state.thumbnail_future.result(timeout=10)
+    app._poll_run(state)
+
+    assert engine_threads == render_threads
+    assert state.canvas.thumbnail_pngs[("a" * 64, 1, 1)] == b"png bytes"
+    assert state.thumbnail_active is False
+
+
+def test_cancelled_thumbnail_batch_ignores_late_callbacks(monkeypatch):
+    state, source, extract, gallery = image_pipeline_state()
+    reference = image_reference("a" * 64, 1)
+    source_document = {"sha256": "a" * 64, "data": b"pdf"}
+    render_started = threading.Event()
+    release_render = threading.Event()
+    render_calls = []
+
+    monkeypatch.setattr(
+        app.adapter,
+        "run_graph",
+        lambda *_args, **_kwargs: {
+            "node_outputs": {
+                source.file_id: {"document": source_document},
+                extract.file_id: {"images": [reference]},
+                gallery.file_id: {},
+            },
+            "source_documents": {"a" * 64: source_document},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        },
+    )
+
+    def fake_render(_references, _source_documents, on_thumbnail, *, cancel):
+        render_calls.append(True)
+        render_started.set()
+        assert release_render.wait(timeout=10)
+        on_thumbnail(0, b"late png")
+        return not cancel.is_set()
+
+    monkeypatch.setattr(app.thumbnails, "render_thumbnails", fake_render)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+    app._start_run(state)
+    finish_run(state)
+    try:
+        assert render_started.wait(timeout=10)
+        app._request_thumbnails_for_selection_change(state)
+        app._request_cancel(state)
+        assert state.thumbnail_cancel_event is not None
+        assert state.thumbnail_cancel_event.is_set()
+        assert state.thumbnail_inspector_node_id == state.selected_node_id
+    finally:
+        release_render.set()
+    assert state.thumbnail_future is not None
+    state.thumbnail_future.result(timeout=10)
+    app._poll_run(state)
+    app._request_thumbnails_for_selection_change(state)
+
+    assert state.canvas.thumbnail_pngs == {}
+    assert state.node_outputs[extract.file_id]["images"] == [reference]
+    assert state.run_message == "Thumbnail rendering cancelled."
+    assert render_calls == [True]
+    assert state.thumbnail_future is None
+
+
+def test_thumbnail_render_error_is_shown_without_losing_run_results(monkeypatch):
+    state, source, extract, gallery = image_pipeline_state()
+    reference = image_reference("a" * 64, 1)
+    source_document = {"sha256": "a" * 64, "data": b"pdf"}
+    monkeypatch.setattr(
+        app.adapter,
+        "run_graph",
+        lambda *_args, **_kwargs: {
+            "node_outputs": {
+                source.file_id: {"document": source_document},
+                extract.file_id: {"images": [reference]},
+                gallery.file_id: {},
+            },
+            "source_documents": {"a" * 64: source_document},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        },
+    )
+
+    render_calls = []
+
+    def fail_render(*_args, **_kwargs):
+        render_calls.append(True)
+        raise ValueError("bad image data")
+
+    monkeypatch.setattr(app.thumbnails, "render_thumbnails", fail_render)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_run(state)
+    finish_run(state)
+    app._request_thumbnails_for_selection_change(state)
+    assert state.thumbnail_future is not None
+    state.thumbnail_future.result(timeout=10)
+    app._poll_run(state)
+    app._request_thumbnails_for_selection_change(state)
+
+    assert app.status_text(state) == "Thumbnail rendering failed: bad image data"
+    assert state.node_outputs[extract.file_id]["images"] == [reference]
+    assert state.source_documents == {"a" * 64: source_document}
+    assert render_calls == [True]
+
+
+def test_selection_changed_during_thumbnail_batch_is_requested_afterward(monkeypatch):
+    graph = adapter.Graph.empty()
+    first = graph.add_node("extract_images", (0.0, 0.0))
+    second = graph.add_node("extract_images", (1.0, 0.0))
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.selected_node_id = first.id
+    first_images = [image_reference("a" * 64, index) for index in range(1, 61)]
+    second_images = [image_reference("b" * 64, index) for index in range(1, 61)]
+    state.node_outputs = {
+        first.file_id: {"images": first_images},
+        second.file_id: {"images": second_images},
+    }
+    state.canvas.node_outputs = state.node_outputs
+    state.source_documents = {
+        "a" * 64: {"sha256": "a" * 64, "data": b"a"},
+        "b" * 64: {"sha256": "b" * 64, "data": b"b"},
+    }
+    first_started = threading.Event()
+    release_first = threading.Event()
+    render_keys = []
+
+    def fake_render(references, _source_documents, on_thumbnail, *, cancel):
+        keys = [app.canvas.image_reference_key(reference) for reference in references]
+        render_keys.append(keys)
+        if len(render_keys) == 1:
+            first_started.set()
+            assert release_first.wait(timeout=10)
+        for position in range(len(references)):
+            on_thumbnail(position, f"png-{len(render_keys)}".encode())
+        return not cancel.is_set()
+
+    monkeypatch.setattr(app.thumbnails, "render_thumbnails", fake_render)
+    app._request_thumbnails_for_selection_change(state)
+    try:
+        assert first_started.wait(timeout=10)
+        state.selected_node_id = second.id
+        app._request_thumbnails_for_selection_change(state)
+        assert state.thumbnail_inspector_node_id == first.id
+    finally:
+        release_first.set()
+
+    assert state.thumbnail_future is not None
+    state.thumbnail_future.result(timeout=10)
+    app._poll_run(state)
+    app._request_thumbnails_for_selection_change(state)
+
+    assert state.thumbnail_active
+    assert state.thumbnail_inspector_node_id == second.id
+    assert state.thumbnail_future is not None
+    state.thumbnail_future.result(timeout=10)
+    app._poll_run(state)
+    app._request_thumbnails_for_selection_change(state)
+
+    assert len(render_keys) == 2
+    assert render_keys[0] == [
+        *(("a" * 64, 1, index) for index in range(1, 51)),
+        *(("b" * 64, 1, index) for index in range(1, 13)),
+    ]
+    assert render_keys[1] == [
+        ("b" * 64, 1, index) for index in range(13, 51)
+    ]
+    assert state.thumbnail_active is False
 
 
 def test_incoming_image_count_uses_linked_result():
@@ -1067,6 +1384,106 @@ def test_f5_cancel_shows_cancelling_message_immediately(monkeypatch):
 
     assert state.cancel_event.is_set()
     assert state.run_message == "Cancelling... finishing the current node"
+
+
+def test_f5_cancels_thumbnail_rendering_even_while_typing(monkeypatch):
+    state = app.AppState()
+    state.thumbnail_active = True
+    state.thumbnail_cancel_event = threading.Event()
+    state.cancel_event = state.thumbnail_cancel_event
+    monkeypatch.setattr(app.imgui, "is_any_item_active", lambda: True)
+    monkeypatch.setattr(
+        app.imgui,
+        "shortcut",
+        lambda chord, _flags: chord == app.imgui.Key.f5,
+    )
+
+    app._draw_shortcuts(state)
+
+    assert state.thumbnail_cancel_event.is_set()
+    assert state.run_message == "Cancelling thumbnail rendering..."
+
+
+def test_toolbar_cancel_cancels_thumbnail_rendering(monkeypatch):
+    state = app.AppState()
+    state.thumbnail_active = True
+    state.thumbnail_cancel_event = threading.Event()
+    state.cancel_event = state.thumbnail_cancel_event
+    button_labels = []
+
+    for name in (
+        "push_style_color",
+        "begin_child",
+        "set_cursor_pos",
+        "text_colored",
+        "same_line",
+        "text",
+        "end_disabled",
+        "end_child",
+        "pop_style_color",
+    ):
+        monkeypatch.setattr(app.imgui, name, lambda *_args: None)
+    monkeypatch.setattr(app.imgui, "calc_text_size", lambda *_args: app.ImVec2(10.0, 10.0))
+    monkeypatch.setattr(app.imgui, "get_window_width", lambda: 1200.0)
+    monkeypatch.setattr(app.imgui, "begin_disabled", lambda *_args: None)
+    monkeypatch.setattr(
+        app.imgui,
+        "button",
+        lambda label, *_args: button_labels.append(label) or label == "Cancel",
+    )
+
+    app._toolbar(state)
+
+    assert "Cancel" in button_labels
+    assert state.thumbnail_cancel_event.is_set()
+    assert state.run_message == "Cancelling thumbnail rendering..."
+
+
+def test_new_cancels_thumbnail_batch_clears_pngs_and_defers_image_cache_free(
+    monkeypatch,
+):
+    state = app.AppState()
+    cancel_event = threading.Event()
+    state.thumbnail_active = True
+    state.thumbnail_cancel_event = cancel_event
+    state.cancel_event = cancel_event
+    state.thumbnail_batch_id = 1
+    state.canvas.thumbnail_pngs[("a" * 64, 1, 1)] = b"old png"
+
+    app._request_action(state, "new")
+
+    assert cancel_event.is_set()
+    assert state.canvas.thumbnail_pngs == {}
+    assert state.free_image_cache_pending
+
+    calls = []
+    state.canvas.editor = object()
+    monkeypatch.setattr(app.hello_imgui, "free_image_cache", lambda: calls.append("free"))
+    monkeypatch.setattr(app, "_draw_ui", lambda _state: calls.append("draw"))
+
+    app.draw_app(state)
+
+    assert calls == ["free", "draw"]
+    assert not state.free_image_cache_pending
+
+
+@pytest.mark.parametrize("action", ["open", "close"])
+def test_open_and_close_cancel_thumbnail_work(monkeypatch, action):
+    state = app.AppState()
+    cancel_event = threading.Event()
+    state.thumbnail_active = True
+    state.thumbnail_cancel_event = cancel_event
+    state.cancel_event = cancel_event
+    state.thumbnail_batch_id = 1
+    monkeypatch.setattr(app.win_dialogs, "open_file", lambda *_args, **_kwargs: object())
+
+    if action == "open":
+        app._request_action(state, "open")
+    else:
+        assert app._confirm_exit(state)
+
+    assert cancel_event.is_set()
+    assert state.thumbnail_active is False
 
 
 def test_toolbar_shows_disabled_cancelling_button_after_cancel(monkeypatch):

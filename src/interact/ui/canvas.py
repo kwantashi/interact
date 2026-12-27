@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from imgui_bundle import imgui, imgui_node_editor as ed, ImVec2, ImVec4  # type: ignore[import-not-found]
+from imgui_bundle import hello_imgui, imgui, imgui_node_editor as ed, ImVec2, ImVec4  # type: ignore[import-not-found]
 
 from interact.ui import adapter, theme
 
@@ -35,6 +36,8 @@ DISPLAY_TITLES = {
     "merge": "Merge",
 }
 
+ImageReferenceKey = tuple[str, int, int]
+
 
 @dataclass
 class CanvasState:
@@ -56,6 +59,7 @@ class CanvasState:
     node_states: dict[str, str] = field(default_factory=dict)
     node_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     node_errors: dict[str, dict[str, str]] = field(default_factory=dict)
+    thumbnail_pngs: dict[ImageReferenceKey, bytes] = field(default_factory=dict)
     stale_node_ids: set[str] = field(default_factory=set)
     collapsed_node_ids: set[str] = field(default_factory=set)
     on_semantic_change: Callable[[set[str], set[str], adapter.Graph], None] | None = None
@@ -255,6 +259,93 @@ def _image_lines(images: list[Any]) -> list[str]:
     return lines
 
 
+def image_collection_items(value: Any) -> tuple[list[Any], bool] | None:
+    if isinstance(value, list):
+        return value, False
+    if isinstance(value, dict) and value.get("kind") == "image_group":
+        images = value.get("images")
+        return (images if isinstance(images, list) else []), True
+    return None
+
+
+def image_reference_key(value: Any) -> ImageReferenceKey | None:
+    if not isinstance(value, dict):
+        return None
+    source_sha256 = value.get("source_sha256")
+    page_number = value.get("page_number")
+    index_on_page = value.get("index_on_page")
+    if (
+        not isinstance(source_sha256, str)
+        or not source_sha256
+        or type(page_number) is not int
+        or page_number < 1
+        or type(index_on_page) is not int
+        or index_on_page < 1
+    ):
+        return None
+    return source_sha256, page_number, index_on_page
+
+
+def draw_image_collection(
+    value: Any,
+    thumbnail_pngs: dict[ImageReferenceKey, bytes],
+    max_images: int,
+    color: ImVec4 | None = None,
+) -> bool:
+    collection = image_collection_items(value)
+    if collection is None:
+        return False
+    images, is_group = collection
+    if is_group:
+        imgui.text("Image group")
+
+    visible_images = images[:max_images]
+    available_width = max(1.0, imgui.get_content_region_avail().x)
+    max_cell_size = 96.0
+    columns = max(1, int(available_width // max_cell_size))
+    cell_width = available_width / columns
+    for index, image in enumerate(visible_images):
+        if index % columns:
+            imgui.same_line()
+        imgui.begin_group()
+        screen_x = imgui.get_cursor_screen_pos().x
+        imgui.push_text_wrap_pos(screen_x + cell_width)
+        key = image_reference_key(image)
+        png_bytes = thumbnail_pngs.get(key) if key is not None else None
+        if png_bytes is None:
+            line = _image_lines([image])[0]
+            if color is None:
+                imgui.text_wrapped(line)
+            else:
+                imgui.text_colored(color, line)
+        else:
+            cache_key = hashlib.sha256(png_bytes).hexdigest()
+            rendered = hello_imgui.image_and_size_from_encoded_data(
+                png_bytes,
+                cache_key,
+            )
+            image_width = rendered.size.x
+            image_height = rendered.size.y
+            if image_width > 0.0 and image_height > 0.0:
+                scale = min(1.0, cell_width / image_width, max_cell_size / image_height)
+                imgui.image(
+                    imgui.ImTextureRef(rendered.texture_id),
+                    ImVec2(image_width * scale, image_height * scale),
+                )
+            else:
+                line = _image_lines([image])[0]
+                if color is None:
+                    imgui.text_wrapped(line)
+                else:
+                    imgui.text_colored(color, line)
+        imgui.pop_text_wrap_pos()
+        imgui.end_group()
+
+    if len(images) > max_images:
+        imgui.text(f"+{len(images) - max_images} more")
+    return True
+
+
 def preview_for_node(state: CanvasState, node: adapter.Node) -> Any:
     outputs = state.node_outputs.get(node.file_id)
     if outputs:
@@ -312,11 +403,15 @@ def _draw_node(state: CanvasState, node: adapter.Node) -> None:
     if value is not None and node.file_id not in state.collapsed_node_ids:
         preview_pos = imgui.get_cursor_screen_pos()
         imgui.set_cursor_screen_pos(ImVec2(preview_pos.x + theme.SIZES["content_padding"], preview_pos.y))
-        imgui.push_text_wrap_pos(
-            node_right - theme.SIZES["content_padding"]
-        )
-        imgui.text_colored(theme.COLORS["muted"], "\n".join(bounded_preview_lines(value, 3, 48)))
-        imgui.pop_text_wrap_pos()
+        if not draw_image_collection(
+            value,
+            state.thumbnail_pngs,
+            12,
+            theme.COLORS["muted"],
+        ):
+            imgui.push_text_wrap_pos(node_right - theme.SIZES["content_padding"])
+            imgui.text_colored(theme.COLORS["muted"], "\n".join(bounded_preview_lines(value, 3, 48)))
+            imgui.pop_text_wrap_pos()
     node_error = state.node_errors.get(node.file_id)
     if node_error:
         imgui.text_colored(theme.COLORS["warning"], node_error["kind"])
