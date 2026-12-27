@@ -16,7 +16,6 @@ from imgui_bundle import (
     imgui,
     imgui_node_editor as ed,  # type: ignore[import-not-found]
     immapp,
-    portable_file_dialogs as pfd,  # type: ignore[import-not-found]
     ImVec2,
 )
 
@@ -24,7 +23,7 @@ from interact import cache
 from interact.errors import InvalidGraphError
 from interact.format import graph_from_data
 from interact.validate import validate_graph
-from interact.ui import adapter, canvas, theme
+from interact.ui import adapter, canvas, theme, win_dialogs
 
 _ENGINE_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="interact-engine")
 
@@ -62,6 +61,9 @@ class AppState:
     undo_stack: list[GraphHistoryEntry] = field(default_factory=list)
     redo_stack: list[GraphHistoryEntry] = field(default_factory=list)
     run_refusal_message: str = ""
+    pick_drafts: dict[str, str] = field(default_factory=dict)
+    pick_draft_errors: dict[str, str] = field(default_factory=dict)
+    active_pick_node_id: str | None = None
 
     def __post_init__(self) -> None:
         self.saved_snapshot = adapter.graph_snapshot(self.canvas.graph)
@@ -197,6 +199,9 @@ def _replace_graph(state: AppState, graph: adapter.Graph, path: Path | None) -> 
     state.canvas.fit_on_frame = 2
     state.selected_node_id = None
     state.selected_node_ids.clear()
+    state.pick_drafts.clear()
+    state.pick_draft_errors.clear()
+    state.active_pick_node_id = None
     state.undo_stack.clear()
     state.redo_stack.clear()
     state.current_path = path
@@ -208,7 +213,7 @@ def _replace_graph(state: AppState, graph: adapter.Graph, path: Path | None) -> 
 
 
 def _with_interact_suffix(path: Path) -> Path:
-    return path if path.suffix.lower() == ".interact" else path.with_suffix(".interact")
+    return path if path.suffix.lower() == ".interact" else path.with_name(f"{path.name}.interact")
 
 
 def _recipe_folders_differ(first: Path, second: Path) -> bool:
@@ -258,7 +263,7 @@ def _ensure_editor(state: AppState) -> None:
 def _save(state: AppState, save_as: bool = False) -> None:
     if save_as or state.current_path is None:
         default_path = str(state.current_path) if state.current_path else "Untitled.interact"
-        state.save_dialog = pfd.save_file(
+        state.save_dialog = win_dialogs.save_file(
             "Save Interact file", default_path, ["Interact files", "*.interact"]
         )
         return
@@ -275,7 +280,7 @@ def _continue_pending_action(state: AppState) -> None:
     if action == "new":
         _replace_graph(state, adapter.Graph.empty(), None)
     elif action == "open":
-        state.open_dialog = pfd.open_file(
+        state.open_dialog = win_dialogs.open_file(
             "Open Interact file", filters=["Interact files", "*.interact"]
         )
     elif action == "save":
@@ -469,6 +474,11 @@ def _duplicate_selected(state: AppState) -> None:
 def _request_action(state: AppState, action: str) -> None:
     if state.run_active or state.worker_alive:
         return
+    if _file_dialog_open(state) and (
+        action in {"new", "open", "save_as"}
+        or (action == "save" and state.current_path is None)
+    ):
+        return
     if action in {"save", "save_as"}:
         _save(state, save_as=action == "save_as")
         return
@@ -479,18 +489,48 @@ def _request_action(state: AppState, action: str) -> None:
         _continue_pending_action(state)
 
 
+def _file_dialog_open(state: AppState) -> bool:
+    return any(
+        dialog is not None
+        for dialog in (state.open_dialog, state.save_dialog, state.pdf_dialog)
+    )
+
+
+def _poll_file_dialog(
+    state: AppState,
+    attribute: str,
+    consume_result: Any,
+) -> None:
+    dialog = getattr(state, attribute)
+    if dialog is None:
+        return
+    try:
+        if not dialog.ready():
+            return
+        setattr(state, attribute, None)
+        result = dialog.result()
+        consume_result(result)
+    except Exception as error:
+        setattr(state, attribute, None)
+        state.pending_action = ""
+        state.error_message = f"File dialog failed: {error}"
+
+
 def _poll_dialogs(state: AppState) -> None:
-    if state.open_dialog is not None and state.open_dialog.ready():
-        paths = state.open_dialog.result()
-        state.open_dialog = None
+    def consume_open(paths: Any) -> None:
         if paths:
             _open_file(state, Path(paths[0]))
 
-    if state.save_dialog is not None and state.save_dialog.ready():
-        path = state.save_dialog.result()
-        state.save_dialog = None
+    def consume_save(path: Any) -> None:
         if path:
-            path = str(_with_interact_suffix(Path(path)))
+            selected_path = Path(path)
+            final_path = _with_interact_suffix(selected_path)
+            if final_path != selected_path and final_path.exists():
+                state.error_message = (
+                    f"{final_path.name} already exists. Choose it in the list to replace it."
+                )
+                return
+            path = str(final_path)
             try:
                 _save_to_path(state, Path(path))
             except ValueError as error:
@@ -501,15 +541,17 @@ def _poll_dialogs(state: AppState) -> None:
         else:
             state.pending_action = ""
 
-    if state.pdf_dialog is not None and state.pdf_dialog.ready():
-        paths = state.pdf_dialog.result()
-        state.pdf_dialog = None
+    def consume_pdf(paths: Any) -> None:
         if paths:
             node = state.canvas.graph.find_node(state.selected_node_id or -1)
             if node is not None and node.type_name == "pdf_source":
                 before = copy.deepcopy(state.canvas.graph)
                 node.params["path"] = paths[0]
                 state.canvas.semantic_change({node.file_id}, before=before)
+
+    _poll_file_dialog(state, "open_dialog", consume_open)
+    _poll_file_dialog(state, "save_dialog", consume_save)
+    _poll_file_dialog(state, "pdf_dialog", consume_pdf)
 
 
 def _draw_unsaved_prompt(state: AppState) -> None:
@@ -584,7 +626,75 @@ def parse_one_based_indexes(text: str) -> list[int]:
         raise ValueError("Items must be 1-based numbers, for example 1,3,5.") from error
     if any(index < 1 for index in indexes):
         raise ValueError("Items must be 1-based numbers, for example 1,3,5.")
+    if len(set(indexes)) != len(indexes):
+        raise ValueError("Items must not contain duplicates.")
     return indexes
+
+
+def _apply_pick_draft(state: AppState, node_file_id: str) -> bool:
+    node = next((item for item in state.canvas.graph.nodes if item.file_id == node_file_id), None)
+    if node is None:
+        state.pick_drafts.pop(node_file_id, None)
+        state.pick_draft_errors.pop(node_file_id, None)
+        return True
+    if node_file_id not in state.pick_drafts:
+        return True
+    try:
+        indexes = parse_one_based_indexes(state.pick_drafts[node_file_id])
+    except ValueError as error:
+        state.pick_draft_errors[node_file_id] = str(error)
+        return False
+
+    if indexes != node.params.get("items", []):
+        before = copy.deepcopy(state.canvas.graph)
+        node.params["items"] = indexes
+        state.canvas.semantic_change({node.file_id}, before=before)
+    state.pick_drafts.pop(node_file_id, None)
+    state.pick_draft_errors.pop(node_file_id, None)
+    return True
+
+
+def _commit_pick_draft_on_selection_change(state: AppState, node: adapter.Node | None) -> None:
+    active_node_id = state.active_pick_node_id
+    if active_node_id is None or (node is not None and node.file_id == active_node_id):
+        return
+    _apply_pick_draft(state, active_node_id)
+    state.active_pick_node_id = None
+
+
+def _draw_pick_items(state: AppState, node: adapter.Node) -> None:
+    node_id = node.file_id
+    original = ",".join(str(value) for value in node.params.get("items", []))
+    raw = state.pick_drafts.get(node_id, original)
+    imgui.text("Items (1-based)")
+    imgui.set_next_item_width(-1.0)
+    submitted, edited = imgui.input_text(
+        "##Items (1-based)",
+        raw,
+        imgui.InputTextFlags_.enter_returns_true,
+    )
+    focused = imgui.is_item_focused()
+    deactivated_after_edit = imgui.is_item_deactivated_after_edit()
+
+    if edited != raw:
+        if edited == original:
+            state.pick_drafts.pop(node_id, None)
+            state.pick_draft_errors.pop(node_id, None)
+        else:
+            state.pick_drafts[node_id] = edited
+            state.pick_draft_errors.pop(node_id, None)
+
+    if focused:
+        state.active_pick_node_id = node_id
+    if submitted or deactivated_after_edit:
+        if node_id in state.pick_drafts:
+            _apply_pick_draft(state, node_id)
+        if not focused and state.active_pick_node_id == node_id:
+            state.active_pick_node_id = None
+
+    error = state.pick_draft_errors.get(node_id)
+    if error:
+        imgui.text_colored(theme.COLORS["warning"], error)
 
 
 def incoming_image_count(state: AppState, node: adapter.Node) -> int:
@@ -612,6 +722,7 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
     imgui.text("Properties")
     imgui.separator()
     node = state.canvas.graph.find_node(state.selected_node_id) if state.selected_node_id is not None else None
+    _commit_pick_draft_on_selection_change(state, node)
     if node is not None:
         graph_before = copy.deepcopy(state.canvas.graph)
         imgui.text(node.type_name.replace("_", " ").title())
@@ -630,26 +741,18 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
         if node.type_name == "pdf_source":
             changed, params["path"] = text_field("PDF path", params.get("path", ""))
             params_edited |= changed
-            if imgui.button("Choose PDF..."):
-                state.pdf_dialog = pfd.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
             changed, sha256 = text_field("SHA-256", params.get("sha256") or "")
             params["sha256"] = sha256 or None
             params_edited |= changed
+            if imgui.button("Choose PDF..."):
+                state.pdf_dialog = win_dialogs.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
         elif node.type_name == "library_source":
             changed, params["entry_id"] = text_field("Entry ID", params.get("entry_id", ""))
             params_edited |= changed
             changed, params["sha256"] = text_field("SHA-256", params.get("sha256", ""))
             params_edited |= changed
         elif node.type_name == "pick":
-            raw = ",".join(str(value) for value in params.get("items", []))
-            changed, raw = text_field("Items (1-based)", raw)
-            if changed:
-                try:
-                    params["items"] = parse_one_based_indexes(raw)
-                    params_edited = True
-                    state.error_message = ""
-                except ValueError as error:
-                    state.error_message = str(error)
+            _draw_pick_items(state, node)
         elif node.type_name == "group":
             order = params.get("order")
             if order is None:
@@ -789,6 +892,8 @@ def _draw_shortcuts(state: AppState) -> None:
     for key, action in ((imgui.Key.n, "new"), (imgui.Key.o, "open"), (imgui.Key.s, "save")):
         if imgui.shortcut(imgui.Key.mod_ctrl | key, imgui.InputFlags_.route_global):
             _request_action(state, action)
+            if _file_dialog_open(state):
+                return
     if imgui.shortcut(imgui.Key.mod_shift | imgui.Key.a, imgui.InputFlags_.route_global):
         state.canvas.open_add_menu()
         state.canvas.add_menu_position = imgui.get_mouse_pos()
@@ -808,8 +913,8 @@ def _draw_shortcuts(state: AppState) -> None:
 
 def _draw_ui(state: AppState) -> None:
     _poll_run(state)
-    _draw_shortcuts(state)
     _poll_dialogs(state)
+    _draw_shortcuts(state)
     _ensure_editor(state)
     _toolbar(state)
     _ensure_editor(state)

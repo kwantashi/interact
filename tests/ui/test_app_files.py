@@ -47,7 +47,62 @@ def test_invalid_open_leaves_current_graph_untouched(tmp_path):
 
 def test_save_as_path_uses_interact_extension():
     assert app._with_interact_suffix(Path("archive")) == Path("archive.interact")
+    assert app._with_interact_suffix(Path("merge.pdf")) == Path("merge.pdf.interact")
     assert app._with_interact_suffix(Path("archive.INTERACT")) == Path("archive.INTERACT")
+
+
+def test_save_as_refuses_appended_name_when_it_already_exists(tmp_path, monkeypatch):
+    selected_path = tmp_path / "merge.pdf"
+    final_path = tmp_path / "merge.pdf.interact"
+    final_path.write_text("existing recipe", encoding="utf-8")
+    state = app.AppState()
+
+    class SaveDialog:
+        def ready(self):
+            return True
+
+        def result(self):
+            return str(selected_path)
+
+    state.save_dialog = SaveDialog()
+    monkeypatch.setattr(
+        app,
+        "_save_to_path",
+        lambda *_args: pytest.fail("existing file must not be overwritten"),
+    )
+
+    app._poll_dialogs(state)
+
+    assert state.error_message == (
+        "merge.pdf.interact already exists. Choose it in the list to replace it."
+    )
+    assert final_path.read_text(encoding="utf-8") == "existing recipe"
+
+
+def test_save_as_keeps_user_selected_interact_name(tmp_path, monkeypatch):
+    selected_path = tmp_path / "merge.interact"
+    selected_path.write_text("existing recipe", encoding="utf-8")
+    state = app.AppState()
+
+    class SaveDialog:
+        def ready(self):
+            return True
+
+        def result(self):
+            return str(selected_path)
+
+    saved_paths = []
+    state.save_dialog = SaveDialog()
+    monkeypatch.setattr(
+        app,
+        "_save_to_path",
+        lambda _state, path: saved_paths.append(path),
+    )
+
+    app._poll_dialogs(state)
+
+    assert saved_paths == [selected_path]
+    assert state.error_message == ""
 
 
 def test_save_as_makes_relative_pdf_paths_absolute_and_updates_history(tmp_path):
@@ -227,13 +282,139 @@ def test_incoming_image_count_uses_linked_result():
 
 def test_parse_one_based_indexes_accepts_valid_and_rejects_bad_input():
     assert app.parse_one_based_indexes("1,3,5") == [1, 3, 5]
-    for text in ("", "1,,3", "0,2", "1.5", "x"):
+    for text in ("", "1,,3", "0,2", "1.5", "x", "1,1"):
         try:
             app.parse_one_based_indexes(text)
         except ValueError as error:
-            assert "1-based" in str(error)
+            assert "1-based" in str(error) or "duplicates" in str(error)
         else:
             raise AssertionError(f"bad Pick input accepted: {text!r}")
+
+
+def _pick_field_state():
+    state = app.AppState()
+    graph = adapter.Graph.empty()
+    node = graph.add_node("pick", (0.0, 0.0), params={"items": [1]})
+    state.canvas.graph = graph
+    return state, node
+
+
+def _mock_pick_field(monkeypatch, *, submitted=False, edited="1", focused=True, deactivated=False):
+    monkeypatch.setattr(app.imgui, "text", lambda *_args: None)
+    monkeypatch.setattr(app.imgui, "set_next_item_width", lambda *_args: None)
+    monkeypatch.setattr(
+        app.imgui,
+        "input_text",
+        lambda *_args: (submitted, edited),
+    )
+    monkeypatch.setattr(app.imgui, "is_item_focused", lambda: focused)
+    monkeypatch.setattr(app.imgui, "is_item_deactivated_after_edit", lambda: deactivated)
+    errors = []
+    monkeypatch.setattr(
+        app.imgui,
+        "text_colored",
+        lambda _color, text: errors.append(text),
+    )
+    return errors
+
+
+def test_pick_field_keeps_unfinished_draft_out_of_graph_history_and_stale_results(monkeypatch):
+    state, node = _pick_field_state()
+    state.node_outputs[node.file_id] = {"images": ["old"]}
+    state.canvas.node_outputs = state.node_outputs
+    errors = _mock_pick_field(monkeypatch, edited="2,3")
+
+    app._draw_pick_items(state, node)
+
+    assert node.params["items"] == [1]
+    assert state.pick_drafts == {node.file_id: "2,3"}
+    assert state.undo_stack == []
+    assert state.canvas.stale_node_ids == set()
+    assert state.node_outputs[node.file_id] == {"images": ["old"]}
+    assert errors == []
+
+
+@pytest.mark.parametrize("commit", ["enter", "focus_loss"])
+def test_pick_field_commits_valid_draft_once(monkeypatch, commit):
+    state, node = _pick_field_state()
+    state.node_outputs[node.file_id] = {"images": ["old"]}
+    state.canvas.node_outputs = state.node_outputs
+    _mock_pick_field(
+        monkeypatch,
+        submitted=commit == "enter",
+        edited="2,3",
+        focused=commit == "enter",
+        deactivated=commit == "focus_loss",
+    )
+    if commit == "focus_loss":
+        state.pick_drafts[node.file_id] = "2,3"
+        state.active_pick_node_id = node.file_id
+
+    app._draw_pick_items(state, node)
+
+    assert node.params["items"] == [2, 3]
+    assert state.pick_drafts == {}
+    assert len(state.undo_stack) == 1
+    assert state.canvas.stale_node_ids == {node.file_id}
+    assert state.node_outputs[node.file_id] == {"images": ["old"]}
+
+
+def test_pick_draft_is_applied_to_its_node_when_selection_changes():
+    state, original = _pick_field_state()
+    selected = state.canvas.graph.add_node("pick", (1.0, 0.0), params={"items": [4]})
+    state.pick_drafts[original.file_id] = "2,3"
+    state.active_pick_node_id = original.file_id
+
+    app._commit_pick_draft_on_selection_change(state, selected)
+
+    assert original.params["items"] == [2, 3]
+    assert selected.params["items"] == [4]
+    assert len(state.undo_stack) == 1
+    assert state.active_pick_node_id is None
+
+
+@pytest.mark.parametrize("deselect", [False, True])
+def test_pick_focus_without_draft_can_be_left_for_another_selection(monkeypatch, deselect):
+    state, node = _pick_field_state()
+    other = state.canvas.graph.add_node("pick", (1.0, 0.0), params={"items": [4]})
+    _mock_pick_field(monkeypatch, edited="1", focused=True)
+
+    app._draw_pick_items(state, node)
+    app._commit_pick_draft_on_selection_change(state, None if deselect else other)
+
+    assert node.params["items"] == [1]
+    assert state.pick_drafts == {}
+    assert state.undo_stack == []
+    assert state.active_pick_node_id is None
+
+
+def test_pick_enter_then_selection_change_without_draft_is_safe(monkeypatch):
+    state, node = _pick_field_state()
+    other = state.canvas.graph.add_node("pick", (1.0, 0.0), params={"items": [4]})
+    _mock_pick_field(monkeypatch, submitted=True, edited="2,3", focused=True)
+
+    app._draw_pick_items(state, node)
+    app._commit_pick_draft_on_selection_change(state, other)
+
+    assert node.params["items"] == [2, 3]
+    assert other.params["items"] == [4]
+    assert state.pick_drafts == {}
+    assert len(state.undo_stack) == 1
+    assert state.active_pick_node_id is None
+
+
+def test_pick_field_shows_duplicate_error_without_popup_or_graph_change(monkeypatch):
+    state, node = _pick_field_state()
+    errors = _mock_pick_field(monkeypatch, submitted=True, edited="1,1")
+
+    app._draw_pick_items(state, node)
+
+    assert node.params["items"] == [1]
+    assert state.undo_stack == []
+    assert state.canvas.stale_node_ids == set()
+    assert state.error_message == ""
+    assert errors == ["Items must not contain duplicates."]
+    assert state.pick_drafts == {node.file_id: "1,1"}
 
 
 def test_duplicate_selected_nodes_copies_params_without_links_or_results():
@@ -285,6 +466,84 @@ def test_shift_a_opens_add_menu_and_shift_d_duplicates(monkeypatch):
     app._draw_shortcuts(state)
     assert len(state.canvas.graph.nodes) == 4
     assert len(state.canvas.graph.links) == 2
+
+
+def test_file_dialog_ignores_new_open_and_save_as_toolbar_requests(monkeypatch):
+    state = app.AppState()
+    state.open_dialog = object()
+    before_graph = state.canvas.graph.to_document()
+    button_labels = []
+    requested = {"New", "Open", "Save As"}
+
+    for name in (
+        "push_style_color",
+        "begin_child",
+        "set_cursor_pos",
+        "text_colored",
+        "same_line",
+        "text",
+        "begin_disabled",
+        "end_disabled",
+        "end_child",
+        "pop_style_color",
+    ):
+        monkeypatch.setattr(app.imgui, name, lambda *_args: None)
+    monkeypatch.setattr(app.imgui, "calc_text_size", lambda *_args: app.ImVec2(10.0, 10.0))
+    monkeypatch.setattr(app.imgui, "get_window_width", lambda: 1200.0)
+    monkeypatch.setattr(
+        app.imgui,
+        "button",
+        lambda label, *_args: button_labels.append(label) or label in requested,
+    )
+    monkeypatch.setattr(
+        app.win_dialogs,
+        "open_file",
+        lambda *_args, **_kwargs: pytest.fail("opened another dialog"),
+    )
+    monkeypatch.setattr(
+        app.win_dialogs,
+        "save_file",
+        lambda *_args, **_kwargs: pytest.fail("opened another dialog"),
+    )
+
+    app._toolbar(state)
+
+    assert state.open_dialog is not None
+    assert state.save_dialog is None
+    assert state.pending_action == ""
+    assert state.canvas.graph.to_document() == before_graph
+    assert requested.issubset(button_labels)
+
+
+def test_file_dialog_blocks_new_open_and_save_as_shortcuts(monkeypatch):
+    state = app.AppState()
+    state.save_dialog = object()
+    monkeypatch.setattr(app.imgui, "is_any_item_active", lambda: False)
+    requested = {
+        app.imgui.Key.mod_ctrl | app.imgui.Key.n,
+        app.imgui.Key.mod_ctrl | app.imgui.Key.o,
+    }
+    monkeypatch.setattr(
+        app.imgui,
+        "shortcut",
+        lambda chord, _flags: chord in requested,
+    )
+    monkeypatch.setattr(
+        app.win_dialogs,
+        "open_file",
+        lambda *_args, **_kwargs: pytest.fail("opened another dialog"),
+    )
+    monkeypatch.setattr(
+        app.win_dialogs,
+        "save_file",
+        lambda *_args, **_kwargs: pytest.fail("opened another dialog"),
+    )
+
+    app._draw_shortcuts(state)
+
+    assert state.save_dialog is not None
+    assert state.open_dialog is None
+    assert state.pending_action == ""
 
 
 def test_status_text_reports_stale_before_run_complete():
@@ -512,6 +771,41 @@ def test_canvas_graph_edits_are_rejected_during_a_run(monkeypatch):
     assert canvas_state.graph.nodes == original_nodes
     assert canvas_state.graph.links == original_links
     assert canvas_state.add_menu_open is False
+
+
+def test_cycle_forming_link_is_rejected_before_acceptance(monkeypatch):
+    graph = adapter.Graph.empty()
+    first = graph.add_node("merge", (0.0, 0.0))
+    second = graph.add_node("merge", (1.0, 0.0))
+    graph.connect(first.outputs[0], second.inputs[0])
+    state = app.canvas.CanvasState(graph=graph)
+    accepted = []
+    rejected = []
+
+    class FakePinId:
+        def __init__(self, port_id):
+            self.port_id = port_id
+
+        def __bool__(self):
+            return True
+
+        def id(self):
+            return self.port_id
+
+    pin_ids = iter((second.outputs[0].id, first.inputs[0].id))
+    monkeypatch.setattr(app.canvas.ed, "PinId", lambda: FakePinId(next(pin_ids)))
+    monkeypatch.setattr(app.canvas.ed, "begin_create", lambda *_args: True)
+    monkeypatch.setattr(app.canvas.ed, "query_new_link", lambda *_args: True)
+    monkeypatch.setattr(app.canvas.ed, "reject_new_item", lambda *_args: rejected.append(True))
+    monkeypatch.setattr(app.canvas.ed, "accept_new_item", lambda: accepted.append(True))
+    monkeypatch.setattr(app.canvas.ed, "end_create", lambda: None)
+    monkeypatch.setattr(app.canvas.imgui, "set_tooltip", lambda *_args: None)
+
+    app.canvas._handle_new_links(state, copy.deepcopy(graph))
+
+    assert rejected == [True]
+    assert accepted == []
+    assert len(graph.links) == 1
 
 
 def test_drag_records_one_undo_entry_after_mouse_release(monkeypatch):

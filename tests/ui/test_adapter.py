@@ -45,6 +45,34 @@ def test_merge_input_accepts_multiple_links():
     assert can_connect(second.outputs[0], merge.inputs[0], graph.links)
 
 
+def test_self_connection_is_rejected_as_a_cycle():
+    graph = Graph.empty()
+    node = graph.add_node("merge", (0.0, 0.0))
+
+    assert graph.connection_error(node.outputs[0], node.inputs[0]) == "Connections cannot create a cycle."
+    with pytest.raises(ValueError, match="cycle"):
+        graph.connect(node.outputs[0], node.inputs[0])
+
+
+def test_connection_that_closes_a_multi_node_cycle_is_rejected():
+    graph = Graph.empty()
+    first = graph.add_node("merge", (0.0, 0.0))
+    second = graph.add_node("merge", (1.0, 0.0))
+    third = graph.add_node("merge", (2.0, 0.0))
+    graph.connect(first.outputs[0], second.inputs[0])
+    graph.connect(second.outputs[0], third.inputs[0])
+
+    error = graph.connection_error(third.outputs[0], first.inputs[0])
+
+    assert error == "Connections cannot create a cycle."
+    assert not can_connect(
+        third.outputs[0],
+        first.inputs[0],
+        graph.links,
+        (port for node in graph.nodes for port in (*node.inputs, *node.outputs)),
+    )
+
+
 def test_list_port_types_are_derived_for_ui_display():
     assert adapter.NODE_TYPES["extract_images"].outputs[0].data_type == "Image (list)"
     assert adapter.NODE_TYPES["gallery"].inputs[0].data_type == "Image (list)"

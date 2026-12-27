@@ -216,7 +216,7 @@ def preview_lines(value: Any) -> list[str]:
     if isinstance(value, list):
         return _image_lines(value)
     if isinstance(value, str):
-        return [value]
+        return [line for line in value[:2000].splitlines() if line.strip()]
     return [str(value)]
 
 
@@ -348,7 +348,7 @@ def _handle_new_links(state: CanvasState, before: adapter.Graph) -> None:
         end = state.graph.find_port(end_id.id()) if end_id else None
         if start is not None and end is not None:
             output, input_port = (start, end) if start.direction == "output" else (end, start)
-            error = adapter.connection_error(output, input_port, state.graph.links)
+            error = state.graph.connection_error(output, input_port)
             if error:
                 state.pending_error = error
                 ed.reject_new_item(theme.COLORS["warning"], 2.0)

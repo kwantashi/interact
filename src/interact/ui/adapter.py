@@ -114,20 +114,52 @@ class Link:
     input_port_id: int
 
 
-def connection_error(output: Port, input_port: Port, links: Iterable[Link]) -> str | None:
+def connection_error(
+    output: Port,
+    input_port: Port,
+    links: Iterable[Link],
+    ports: Iterable[Port] | None = None,
+) -> str | None:
     """Return a rejection reason, or None when the proposed connection is valid."""
+    links = tuple(links)
     if output.direction != "output" or input_port.direction != "input":
         return "Connect an output to an input."
     if output.data_type != input_port.data_type:
         return f"Type mismatch: {output.data_type} cannot connect to {input_port.data_type}."
     if not input_port.accepts_many and any(link.input_port_id == input_port.id for link in links):
         return f"{input_port.name} accepts one connection."
+    if output.node_id == input_port.node_id:
+        return "Connections cannot create a cycle."
+    if ports is not None:
+        node_ids_by_port = {port.id: port.node_id for port in ports}
+        downstream: dict[int, set[int]] = {}
+        for link in links:
+            source_id = node_ids_by_port.get(link.output_port_id)
+            target_id = node_ids_by_port.get(link.input_port_id)
+            if source_id is not None and target_id is not None:
+                downstream.setdefault(source_id, set()).add(target_id)
+
+        pending = [input_port.node_id]
+        visited: set[int] = set()
+        while pending:
+            node_id = pending.pop()
+            if node_id == output.node_id:
+                return "Connections cannot create a cycle."
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            pending.extend(downstream.get(node_id, ()))
     return None
 
 
-def can_connect(output: Port, input_port: Port, links: Iterable[Link]) -> bool:
+def can_connect(
+    output: Port,
+    input_port: Port,
+    links: Iterable[Link],
+    ports: Iterable[Port] | None = None,
+) -> bool:
     """Boolean form of the connection rules, suitable for other clients and tests."""
-    return connection_error(output, input_port, links) is None
+    return connection_error(output, input_port, links, ports) is None
 
 
 def missing_inputs(graph: Graph) -> list[str]:
@@ -250,11 +282,15 @@ class Graph:
         return output.value if output is not None else None
 
     def connect(self, output: Port, input_port: Port) -> None:
-        error = connection_error(output, input_port, self.links)
+        error = self.connection_error(output, input_port)
         if error:
             raise ValueError(error)
         self.links.append(Link(self._next_link_id, output.id, input_port.id))
         self._next_link_id += 1
+
+    def connection_error(self, output: Port, input_port: Port) -> str | None:
+        ports = (port for node in self.nodes for port in (*node.inputs, *node.outputs))
+        return connection_error(output, input_port, self.links, ports)
 
     def remove_link(self, link_id: int) -> None:
         self.links = [link for link in self.links if link.id != link_id]

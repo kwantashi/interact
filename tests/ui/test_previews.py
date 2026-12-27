@@ -46,6 +46,17 @@ def test_node_body_preview_is_short():
     assert canvas.node_preview_snippet("x" * 180) == "x" * 97 + "..."
 
 
+def test_text_preview_shows_nonempty_lines_with_existing_clipping():
+    value = "first\n\n  \nsecond line\nthird"
+
+    assert canvas.preview_lines(value) == ["first", "second line", "third"]
+    assert canvas.bounded_preview_lines(value, max_lines=2, max_chars=8) == ["first", "secon..."]
+
+
+def test_text_preview_only_reads_the_first_2000_characters():
+    assert canvas.preview_lines("\n" * 2000 + "outside the preview limit") == []
+
+
 def test_side_panel_preview_is_bounded_by_lines_and_characters():
     value = ["a" * 100, "b" * 100, "c" * 100, "d" * 100, "e" * 100, "f" * 100]
 
