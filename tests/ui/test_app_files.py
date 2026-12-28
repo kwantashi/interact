@@ -1266,6 +1266,8 @@ def test_node_context_menu_actions_keep_target_across_frames(monkeypatch, clicke
         lambda name: name == "Node actions",
     )
     monkeypatch.setattr(app.canvas.imgui, "menu_item_simple", click_menu_item)
+    monkeypatch.setattr(app.canvas.imgui, "begin_disabled", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "end_disabled", lambda: None)
     monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
     state.on_run_to_node = started.append
 
@@ -1314,6 +1316,8 @@ def test_node_context_menu_ignores_target_removed_before_action(monkeypatch):
         "menu_item_simple",
         lambda label: frame == 1 and label in {"Run to here", "Delete node"},
     )
+    monkeypatch.setattr(app.canvas.imgui, "begin_disabled", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "end_disabled", lambda: None)
     monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
     state.on_run_to_node = lambda _node_id: actions.append("run")
 
@@ -1345,8 +1349,9 @@ def test_empty_library_entry_makes_node_unfinished():
 
 def test_node_cancelled_event_and_cancelled_run_status_are_applied_on_gui_thread():
     state = app.AppState()
+    node = state.canvas.graph.add_node("viewer", (0.0, 0.0))
     state.run_events.put(
-        ("event", {"type": "node_cancelled", "node_id": "node-1"})
+        ("event", {"type": "node_cancelled", "node_id": node.file_id})
     )
     state.run_events.put(
         (
@@ -1364,7 +1369,7 @@ def test_node_cancelled_event_and_cancelled_run_status_are_applied_on_gui_thread
 
     app._poll_run(state)
 
-    assert state.canvas.node_states["node-1"] == "cancelled"
+    assert state.canvas.node_states[node.file_id] == "cancelled"
     assert state.run_message == "Run cancelled."
     assert state.run_active is False
 
@@ -1525,51 +1530,460 @@ def test_toolbar_shows_disabled_cancelling_button_after_cancel(monkeypatch):
     assert disabled_values[-1] is True
 
 
-def test_canvas_graph_edits_are_rejected_during_a_run(monkeypatch):
-    canvas_state = app.canvas.CanvasState(graph=adapter.initial_graph())
-    canvas_state.edits_disabled = True
-    original_nodes = copy.deepcopy(canvas_state.graph.nodes)
-    original_links = copy.deepcopy(canvas_state.graph.links)
+def test_link_creation_respects_locked_targets_but_allows_locked_sources(monkeypatch):
+    graph = adapter.Graph.empty()
+    source = graph.add_node("pdf_source", (0.0, 0.0), params={"path": "a.pdf", "sha256": None})
+    extract = graph.add_node("extract_text", (1.0, 0.0))
+    merge = graph.add_node("merge", (2.0, 0.0))
+    viewer = graph.add_node("viewer", (3.0, 0.0))
+    other_extract = graph.add_node("extract_text", (1.0, 1.0))
+    graph.connect(source.outputs[0], extract.inputs[0])
+    graph.connect(extract.outputs[0], merge.inputs[0])
+    state = app.canvas.CanvasState(graph=graph)
+    state.locked_node_ids = {merge.file_id}
+
+    class FakePinId:
+        def __init__(self, port_id):
+            self.port_id = port_id
+
+        def __bool__(self):
+            return True
+
+        def id(self):
+            return self.port_id
+
+    accepted = []
     rejected = []
+    pin_ids = iter(
+        (
+            other_extract.outputs[0].id,
+            merge.inputs[0].id,
+            merge.outputs[0].id,
+            viewer.inputs[0].id,
+        )
+    )
+    monkeypatch.setattr(app.canvas.ed, "PinId", lambda: FakePinId(next(pin_ids)))
     monkeypatch.setattr(app.canvas.ed, "begin_create", lambda *_args: True)
-    monkeypatch.setattr(app.canvas.ed, "query_new_link", lambda *_args: True)
-    monkeypatch.setattr(app.canvas.ed, "reject_new_item", lambda *_args: rejected.append("link"))
+    monkeypatch.setattr(app.canvas.ed, "reject_new_item", lambda *_args: rejected.append(True))
+    monkeypatch.setattr(app.canvas.ed, "accept_new_item", lambda: accepted.append(True) or True)
     monkeypatch.setattr(app.canvas.ed, "end_create", lambda: None)
+    monkeypatch.setattr(app.canvas.imgui, "set_tooltip", lambda *_args: None)
+
+    pin_pairs = iter(
+        (
+            (other_extract.outputs[0].id, merge.inputs[0].id),
+            (merge.outputs[0].id, viewer.inputs[0].id),
+        )
+    )
+
+    def configure_query(start, end):
+        first, second = next(pin_pairs)
+        start.port_id = first
+        end.port_id = second
+        return True
+
+    monkeypatch.setattr(app.canvas.ed, "query_new_link", configure_query)
+    app.canvas._handle_new_links(state, copy.deepcopy(graph))
+    app.canvas._handle_new_links(state, copy.deepcopy(graph))
+
+    assert rejected == [True]
+    assert accepted == [True]
+    assert any(link.output_port_id == merge.outputs[0].id for link in graph.links)
+
+
+def test_deletion_blocks_locked_targets_and_locked_nodes_but_allows_unlocked_nodes(monkeypatch):
+    graph = adapter.Graph.empty()
+    source = graph.add_node("pdf_source", (0.0, 0.0), params={"path": "a.pdf", "sha256": None})
+    extract = graph.add_node("extract_text", (1.0, 0.0))
+    merge = graph.add_node("merge", (2.0, 0.0))
+    viewer = graph.add_node("viewer", (3.0, 0.0))
+    graph.connect(source.outputs[0], extract.inputs[0])
+    graph.connect(extract.outputs[0], merge.inputs[0])
+    locked_link = graph.links[-1]
+    graph.connect(merge.outputs[0], viewer.inputs[0])
+    unlocked_link = graph.links[-1]
+    state = app.canvas.CanvasState(graph=graph, locked_node_ids={merge.file_id})
+    rejected = []
+    accepted = []
+
+    class FakeId:
+        def __init__(self):
+            self.value = None
+
+        def id(self):
+            return self.value
+
+    link_values = iter((locked_link.id, unlocked_link.id, None))
+    node_values = iter((merge.id, viewer.id, None))
+
+    def query(values):
+        def callback(item_id):
+            item_id.value = next(values)
+            return item_id.value is not None
+
+        return callback
+
+    monkeypatch.setattr(app.canvas.ed, "LinkId", FakeId)
+    monkeypatch.setattr(app.canvas.ed, "NodeId", FakeId)
     monkeypatch.setattr(app.canvas.ed, "begin_delete", lambda: True)
-
-    deleted_link_queries = iter((True, False))
-    deleted_node_queries = iter((True, False))
-    monkeypatch.setattr(
-        app.canvas.ed,
-        "query_deleted_link",
-        lambda _link_id: next(deleted_link_queries),
-    )
-    monkeypatch.setattr(
-        app.canvas.ed,
-        "query_deleted_node",
-        lambda _node_id: next(deleted_node_queries),
-    )
-    monkeypatch.setattr(
-        app.canvas.ed,
-        "reject_deleted_item",
-        lambda: rejected.append("delete"),
-    )
+    monkeypatch.setattr(app.canvas.ed, "query_deleted_link", query(link_values))
+    monkeypatch.setattr(app.canvas.ed, "query_deleted_node", query(node_values))
+    monkeypatch.setattr(app.canvas.ed, "reject_deleted_item", lambda: rejected.append(True))
+    monkeypatch.setattr(app.canvas.ed, "accept_deleted_item", lambda: accepted.append(True) or True)
     monkeypatch.setattr(app.canvas.ed, "end_delete", lambda: None)
-    canvas_state.add_menu_open = True
+
+    app.canvas._handle_deletions(state, copy.deepcopy(graph))
+
+    assert rejected == [True, True]
+    assert len(accepted) == 2
+    assert any(link.id == locked_link.id for link in graph.links)
+    assert graph.find_node(merge.id) is merge
+    assert graph.find_node(viewer.id) is None
+    assert all(link.id != unlocked_link.id for link in graph.links)
+
+
+def test_unlocked_node_deletion_cannot_remove_a_link_into_a_locked_node(monkeypatch):
+    graph = adapter.Graph.empty()
+    source_a = graph.add_node("pdf_source", (0.0, 0.0), params={"path": "a.pdf", "sha256": None})
+    extract_a = graph.add_node("extract_text", (1.0, 0.0))
+    source_b = graph.add_node("pdf_source", (0.0, 1.0), params={"path": "b.pdf", "sha256": None})
+    extract_b = graph.add_node("extract_text", (1.0, 1.0))
+    merge = graph.add_node("merge", (2.0, 0.5))
+    graph.connect(source_a.outputs[0], extract_a.inputs[0])
+    graph.connect(source_b.outputs[0], extract_b.inputs[0])
+    graph.connect(extract_a.outputs[0], merge.inputs[0])
+    graph.connect(extract_b.outputs[0], merge.inputs[0])
+    state = app.canvas.CanvasState(graph=graph, locked_node_ids={merge.file_id})
+    rejected = []
+
+    class FakeId:
+        def __init__(self):
+            self.value = None
+
+        def id(self):
+            return self.value
+
+    node_values = iter((extract_b.id, None))
+    monkeypatch.setattr(app.canvas.ed, "LinkId", FakeId)
+    monkeypatch.setattr(app.canvas.ed, "NodeId", FakeId)
+    monkeypatch.setattr(app.canvas.ed, "begin_delete", lambda: True)
+    monkeypatch.setattr(app.canvas.ed, "query_deleted_link", lambda _item: False)
+
+    def query_deleted_node(item):
+        item.value = next(node_values)
+        return item.value is not None
+
+    monkeypatch.setattr(app.canvas.ed, "query_deleted_node", query_deleted_node)
+    monkeypatch.setattr(app.canvas.ed, "reject_deleted_item", lambda: rejected.append(True))
+    monkeypatch.setattr(app.canvas.ed, "end_delete", lambda: None)
+
+    app.canvas._handle_deletions(state, copy.deepcopy(graph))
+
+    assert rejected == [True]
+    assert graph.find_node(extract_b.id) is extract_b
+
+
+def test_context_add_menu_remains_available_during_a_run(monkeypatch):
+    graph = adapter.Graph.empty()
+    state = app.canvas.CanvasState(graph=graph, job_active=True)
+    state.add_menu_open = True
+    monkeypatch.setattr(app.canvas.ed, "screen_to_canvas", lambda _pos: app.ImVec2(0.0, 0.0))
+    monkeypatch.setattr(app.canvas.ed, "show_background_context_menu", lambda: False)
+    monkeypatch.setattr(app.canvas.ed, "show_node_context_menu", lambda _node_id: False)
+    monkeypatch.setattr(app.canvas.ed, "NodeId", lambda: object())
+    monkeypatch.setattr(app.canvas.imgui, "set_next_window_pos", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "open_popup", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "begin_popup", lambda name: name == "Add node")
+    monkeypatch.setattr(app.canvas.imgui, "input_text", lambda *_args: (False, ""))
+    monkeypatch.setattr(app.canvas.imgui, "separator_text", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "menu_item_simple", lambda label: label == adapter.NODE_DISPLAY_NAMES["viewer"])
+    monkeypatch.setattr(app.canvas.imgui, "close_current_popup", lambda: None)
+    monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
+
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+
+    assert len(graph.nodes) == 1
+    assert graph.nodes[0].type_name == "viewer"
+
+
+def test_run_shortcuts_allow_add_and_duplicate_but_block_file_and_history_actions(monkeypatch):
+    state = app.AppState()
+    node = state.canvas.graph.add_node("viewer", (0.0, 0.0))
+    state.selected_node_ids = {node.id}
+    state.run_active = True
+    state.run_node_ids = {node.file_id}
+    state.undo_stack.append(
+        app.GraphHistoryEntry(copy.deepcopy(state.canvas.graph), copy.deepcopy(state.canvas.graph))
+    )
+    history_before = len(state.undo_stack)
+    calls = []
+    monkeypatch.setattr(app.imgui, "is_any_item_active", lambda: False)
+    monkeypatch.setattr(app.imgui, "get_mouse_pos", lambda: app.ImVec2(10.0, 20.0))
     monkeypatch.setattr(
-        app.canvas.ed,
-        "show_background_context_menu",
-        lambda: pytest.fail("context menus must not open during a run"),
+        app.imgui,
+        "shortcut",
+        lambda chord, _flags: chord
+        in {
+            app.imgui.Key.mod_shift | app.imgui.Key.a,
+            app.imgui.Key.mod_shift | app.imgui.Key.d,
+            app.imgui.Key.mod_ctrl | app.imgui.Key.z,
+            app.imgui.Key.mod_ctrl | app.imgui.Key.y,
+        },
+    )
+    monkeypatch.setattr(state, "undo", lambda: calls.append("undo"))
+    monkeypatch.setattr(state, "redo", lambda: calls.append("redo"))
+
+    app._draw_shortcuts(state)
+    for action in ("new", "open", "save", "save_as"):
+        app._request_action(state, action)
+
+    assert len(state.canvas.graph.nodes) == 2
+    assert state.canvas.add_menu_open
+    assert len(state.undo_stack) == history_before + 1
+    assert calls == []
+    assert state.pending_action == ""
+
+
+def test_undo_and_redo_methods_are_blocked_while_job_is_active():
+    state = app.AppState()
+    graph = copy.deepcopy(state.canvas.graph)
+    state.undo_stack.append(app.GraphHistoryEntry(graph, graph))
+    state.redo_stack.append(app.GraphHistoryEntry(graph, graph))
+    state.run_active = True
+
+    state.undo()
+    state.redo()
+
+    assert len(state.undo_stack) == 1
+    assert len(state.redo_stack) == 1
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_inspector_locks_only_job_node_params_and_keeps_rename_editable(monkeypatch, locked):
+    state = app.AppState()
+    graph = adapter.Graph.empty()
+    locked_node = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        name="Locked",
+        params={"path": "locked.pdf", "sha256": None},
+    )
+    editable_node = graph.add_node(
+        "pdf_source",
+        (1.0, 0.0),
+        name="Editable",
+        params={"path": "editable.pdf", "sha256": None},
+    )
+    state.canvas.graph = graph
+    state.run_active = True
+    state.run_node_ids = {locked_node.file_id}
+    node = locked_node if locked else editable_node
+    state.selected_node_id = node.id
+    disabled_stack = []
+    shown_text = []
+
+    def begin_disabled(disabled):
+        disabled_stack.append(disabled)
+
+    def end_disabled():
+        disabled_stack.pop()
+
+    def input_text(label, value, *_args):
+        if label == "##Name" and value != "Renamed":
+            return True, "Renamed"
+        if (
+            label == "##PDF path"
+            and not any(disabled_stack)
+            and value != "edited.pdf"
+        ):
+            return True, "edited.pdf"
+        return False, value
+
+    monkeypatch.setattr(app.imgui, "begin_disabled", begin_disabled)
+    monkeypatch.setattr(app.imgui, "end_disabled", end_disabled)
+    monkeypatch.setattr(app.imgui, "input_text", input_text)
+    monkeypatch.setattr(app.imgui, "text_colored", lambda _color, text: shown_text.append(text))
+    monkeypatch.setattr(app.imgui, "button", lambda *_args: False)
+
+    def gui():
+        app.imgui.begin("Inspector lock test")
+        app._draw_inspector(state, 300.0, 500.0)
+        app.imgui.end()
+
+    testing.run(
+        gui_function=gui,
+        test_function=lambda _ctx: None,
+        window_title="Interact inspector lock test",
+        window_size=(640, 480),
     )
 
-    app.canvas._handle_new_links(canvas_state, copy.deepcopy(canvas_state.graph))
-    app.canvas._handle_deletions(canvas_state, copy.deepcopy(canvas_state.graph))
-    app.canvas._handle_context_menu(canvas_state, copy.deepcopy(canvas_state.graph))
+    assert node.name == "Renamed"
+    assert node.params["path"] == ("locked.pdf" if locked else "edited.pdf")
+    assert ("Locked while running" in shown_text) is locked
+    assert len(state.undo_stack) == 1
+    assert state.canvas.stale_node_ids == (set() if locked else {node.file_id})
+    assert state.pdf_dialog is None
 
-    assert rejected == ["link", "delete", "delete"]
-    assert canvas_state.graph.nodes == original_nodes
-    assert canvas_state.graph.links == original_links
-    assert canvas_state.add_menu_open is False
+
+def test_inspector_run_to_here_is_blocked_during_job_even_if_button_reports_click(monkeypatch):
+    state = app.AppState()
+    node = state.canvas.graph.add_node("viewer", (0.0, 0.0))
+    state.selected_node_id = node.id
+    state.run_active = True
+    state.run_node_ids = {node.file_id}
+    started = []
+    monkeypatch.setattr(app, "_start_run", lambda *_args: started.append(True))
+    monkeypatch.setattr(app.imgui, "button", lambda label, *_args: label == "Run to here")
+
+    def gui():
+        app.imgui.begin("Blocked run-to-here inspector test")
+        app._draw_inspector(state, 300.0, 500.0)
+        app.imgui.end()
+
+    testing.run(
+        gui_function=gui,
+        test_function=lambda _ctx: None,
+        window_title="Interact blocked run-to-here test",
+        window_size=(640, 480),
+    )
+
+    assert started == []
+
+
+def test_node_context_actions_respect_job_locks(monkeypatch):
+    graph = adapter.Graph.empty()
+    node = graph.add_node("viewer", (0.0, 0.0))
+    state = app.canvas.CanvasState(
+        graph=graph,
+        job_active=True,
+        locked_node_ids={node.file_id},
+        context_menu_node_id=node.id,
+    )
+    actions = []
+    monkeypatch.setattr(app.canvas.ed, "NodeId", lambda *_args: type("FakeNodeId", (), {"id": lambda self: node.id})())
+    monkeypatch.setattr(app.canvas.ed, "show_background_context_menu", lambda: False)
+    monkeypatch.setattr(app.canvas.ed, "show_node_context_menu", lambda _node_id: False)
+    monkeypatch.setattr(app.canvas.imgui, "begin_popup", lambda name: name == "Node actions")
+    monkeypatch.setattr(app.canvas.imgui, "begin_disabled", lambda *_args: None)
+    monkeypatch.setattr(app.canvas.imgui, "end_disabled", lambda: None)
+    monkeypatch.setattr(app.canvas.imgui, "menu_item_simple", lambda _label: True)
+    monkeypatch.setattr(app.canvas.imgui, "end_popup", lambda: None)
+    monkeypatch.setattr(app.canvas.ed, "delete_node", lambda *_args: actions.append("delete"))
+    state.on_run_to_node = lambda _node_id: actions.append("run")
+
+    app.canvas._handle_context_menu(state, copy.deepcopy(graph))
+
+    assert actions == []
+
+
+def test_locked_pick_draft_is_not_applied_during_job():
+    state = app.AppState()
+    node = state.canvas.graph.add_node("pick", (0.0, 0.0), params={"items": [1]})
+    state.run_active = True
+    state.run_node_ids = {node.file_id}
+    state.pick_drafts[node.file_id] = "2"
+    state.active_pick_node_id = node.file_id
+
+    app._apply_pick_draft(state, node.file_id)
+    app._commit_pick_draft_on_selection_change(state, None)
+
+    assert node.params["items"] == [1]
+    assert state.pick_drafts[node.file_id] == "2"
+    assert state.undo_stack == []
+    assert state.canvas.stale_node_ids == set()
+
+
+def test_run_completion_preserves_unlocked_edits_and_filters_deleted_node_results(monkeypatch):
+    state, nodes = state_with_two_chains()
+    source_a, _extract_a, viewer, source_b, extract_b, gallery = nodes
+    state.node_outputs = {source_b.file_id: {"previous": "keep"}}
+    state.canvas.node_outputs = state.node_outputs
+    worker_started = threading.Event()
+    continue_worker = threading.Event()
+
+    def fake_run(run_graph, **_kwargs):
+        worker_started.set()
+        assert continue_worker.wait(5)
+        return {
+            "node_outputs": {
+                node.file_id: {"result": node.name}
+                for node in run_graph.nodes
+            }
+            | {gallery.file_id: {"result": "deleted"}},
+            "source_documents": {},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        }
+
+    monkeypatch.setattr(app.adapter, "run_graph", fake_run)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+    app._start_run(state, viewer.id)
+    assert worker_started.wait(5)
+
+    before_edit = copy.deepcopy(state.canvas.graph)
+    source_b.params["path"] = "edited.pdf"
+    state.record_history(before_edit, {source_b.file_id})
+    before_delete = copy.deepcopy(state.canvas.graph)
+    state.canvas.graph.remove_node(gallery.id)
+    state.record_history(before_delete, set(), {gallery.file_id})
+    continue_worker.set()
+    finish_run(state)
+
+    assert source_b.params["path"] == "edited.pdf"
+    assert state.node_outputs[source_b.file_id] == {"previous": "keep"}
+    assert gallery.file_id not in state.node_outputs
+    assert state.canvas.graph.find_node(gallery.id) is None
+    assert state.canvas.stale_node_ids == {source_b.file_id, extract_b.file_id}
+    assert {source_a.file_id, viewer.file_id}.issubset(state.node_outputs)
+
+
+def test_running_status_takes_precedence_over_stale_results():
+    state = app.AppState()
+    state.run_active = True
+    state.canvas.stale_node_ids.add("stale-node")
+
+    assert app.status_text(state) == "Running..."
+
+    state.cancel_event = threading.Event()
+    state.cancel_event.set()
+    assert app.status_text(state) == "Cancelling... finishing the current node"
+
+
+def test_locked_merge_link_order_cannot_be_changed(monkeypatch):
+    state = app.AppState()
+    graph = adapter.Graph.empty()
+    first = graph.add_node("extract_text", (0.0, 0.0), name="First")
+    second = graph.add_node("extract_text", (0.0, 1.0), name="Second")
+    merge = graph.add_node("merge", (1.0, 0.5))
+    graph.connect(first.outputs[0], merge.inputs[0])
+    graph.connect(second.outputs[0], merge.inputs[0])
+    initial_order = [link.id for link in graph.links]
+    state.canvas.graph = graph
+    state.run_active = True
+    state.run_node_ids = {merge.file_id}
+    state.selected_node_id = merge.id
+    monkeypatch.setattr(
+        app.imgui,
+        "input_text_multiline",
+        lambda _label, value, *_args: (False, value),
+    )
+    monkeypatch.setattr(app.imgui, "is_item_edited", lambda: False)
+    monkeypatch.setattr(app.imgui, "small_button", lambda label: label == "Up")
+
+    def gui():
+        app.imgui.begin("Locked merge inspector test")
+        app._draw_inspector(state, 300.0, 500.0)
+        app.imgui.end()
+
+    testing.run(
+        gui_function=gui,
+        test_function=lambda _ctx: None,
+        window_title="Interact locked merge inspector test",
+        window_size=(640, 480),
+    )
+
+    assert [link.id for link in graph.links] == initial_order
 
 
 def test_cycle_forming_link_is_rejected_before_acceptance(monkeypatch):

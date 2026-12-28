@@ -66,7 +66,8 @@ class CanvasState:
     on_position_change: Callable[[adapter.Graph], None] | None = None
     on_run_to_node: Callable[[int], None] | None = None
     position_before_snapshot: adapter.Graph | None = None
-    edits_disabled: bool = False
+    locked_node_ids: set[str] = field(default_factory=set)
+    job_active: bool = False
 
     def semantic_change(
         self,
@@ -442,17 +443,17 @@ def _handle_new_links(state: CanvasState, before: adapter.Graph) -> None:
     if not ed.begin_create(theme.COLORS["accent"], theme.SIZES["link_thickness"]):
         return
     start_id, end_id = ed.PinId(), ed.PinId()
-    if state.edits_disabled:
-        if ed.query_new_link(start_id, end_id):
-            ed.reject_new_item(theme.COLORS["warning"], 2.0)
-        ed.end_create()
-        return
     if ed.query_new_link(start_id, end_id):
         start = state.graph.find_port(start_id.id()) if start_id else None
         end = state.graph.find_port(end_id.id()) if end_id else None
         if start is not None and end is not None:
             output, input_port = (start, end) if start.direction == "output" else (end, start)
-            error = state.graph.connection_error(output, input_port)
+            target_node = state.graph.find_node(input_port.node_id)
+            error = (
+                "Locked while running"
+                if target_node is not None and target_node.file_id in state.locked_node_ids
+                else state.graph.connection_error(output, input_port)
+            )
             if error:
                 state.pending_error = error
                 ed.reject_new_item(theme.COLORS["warning"], 2.0)
@@ -468,30 +469,56 @@ def _handle_new_links(state: CanvasState, before: adapter.Graph) -> None:
     ed.end_create()
 
 
+def _node_deletion_locked(state: CanvasState, node: adapter.Node | None) -> bool:
+    if node is None:
+        return False
+    if node.file_id in state.locked_node_ids:
+        return True
+    output_ids = {port.id for port in node.outputs}
+    for link in state.graph.links:
+        if link.output_port_id not in output_ids:
+            continue
+        input_port = state.graph.find_port(link.input_port_id)
+        target_node = (
+            state.graph.find_node(input_port.node_id)
+            if input_port is not None
+            else None
+        )
+        if target_node is not None and target_node.file_id in state.locked_node_ids:
+            return True
+    return False
+
+
 def _handle_deletions(state: CanvasState, before: adapter.Graph) -> None:
     if not ed.begin_delete():
         return
-    if state.edits_disabled:
-        link_id = ed.LinkId()
-        while ed.query_deleted_link(link_id):
-            ed.reject_deleted_item()
-        node_id = ed.NodeId()
-        while ed.query_deleted_node(node_id):
-            ed.reject_deleted_item()
-        ed.end_delete()
-        return
     link_id = ed.LinkId()
     while ed.query_deleted_link(link_id):
-        if ed.accept_deleted_item():
-            input_port = state.graph.find_port(next((link.input_port_id for link in state.graph.links if link.id == link_id.id()), -1))
-            target_node = state.graph.find_node(input_port.node_id) if input_port is not None else None
+        link = next(
+            (item for item in state.graph.links if item.id == link_id.id()),
+            None,
+        )
+        input_port = (
+            state.graph.find_port(link.input_port_id) if link is not None else None
+        )
+        target_node = (
+            state.graph.find_node(input_port.node_id)
+            if input_port is not None
+            else None
+        )
+        if target_node is not None and target_node.file_id in state.locked_node_ids:
+            ed.reject_deleted_item()
+        elif ed.accept_deleted_item():
             state.graph.remove_link(link_id.id())
             if target_node is not None:
                 state.semantic_change({target_node.file_id}, before=before)
+
     node_id = ed.NodeId()
     while ed.query_deleted_node(node_id):
-        if ed.accept_deleted_item():
-            node = state.graph.find_node(node_id.id())
+        node = state.graph.find_node(node_id.id())
+        if _node_deletion_locked(state, node):
+            ed.reject_deleted_item()
+        elif ed.accept_deleted_item():
             removed = {node.file_id} if node is not None else set()
             affected = set()
             if node is not None:
@@ -509,10 +536,6 @@ def _handle_deletions(state: CanvasState, before: adapter.Graph) -> None:
 
 
 def _handle_context_menu(state: CanvasState, before: adapter.Graph) -> None:
-    if state.edits_disabled:
-        state.add_menu_open = False
-        state.context_menu_node_id = None
-        return
     if state.add_menu_open:
         state.add_position = ed.screen_to_canvas(state.add_menu_position)
         imgui.set_next_window_pos(state.add_menu_position)
@@ -547,13 +570,21 @@ def _handle_context_menu(state: CanvasState, before: adapter.Graph) -> None:
             if context_node_id is not None
             else None
         )
+        imgui.begin_disabled(state.job_active)
+        run_to_here = imgui.menu_item_simple("Run to here")
+        imgui.end_disabled()
         if (
-            imgui.menu_item_simple("Run to here")
+            run_to_here
+            and not state.job_active
             and context_node is not None
             and state.on_run_to_node is not None
         ):
             state.on_run_to_node(context_node.id)
-        if imgui.menu_item_simple("Delete node") and context_node is not None:
+        deletion_locked = _node_deletion_locked(state, context_node)
+        imgui.begin_disabled(deletion_locked)
+        delete_node = imgui.menu_item_simple("Delete node")
+        imgui.end_disabled()
+        if delete_node and not deletion_locked and context_node is not None:
             ed.delete_node(ed.NodeId(context_node.id))
         imgui.end_popup()
     else:

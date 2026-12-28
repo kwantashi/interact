@@ -115,6 +115,8 @@ class AppState:
         invalidate_results_from(self, affected_node_ids, removed_ids)
 
     def undo(self) -> None:
+        if self.run_active or self.worker_alive:
+            return
         if not self.undo_stack:
             return
         entry = self.undo_stack.pop()
@@ -123,6 +125,8 @@ class AppState:
         self.restore_history(entry.before, entry.affected_node_ids)
 
     def redo(self) -> None:
+        if self.run_active or self.worker_alive:
+            return
         if not self.redo_stack:
             return
         entry = self.redo_stack.pop()
@@ -719,6 +723,9 @@ def _poll_run(state: AppState) -> None:
             break
         if kind == "event":
             node_id = payload["node_id"]
+            current_ids = {node.file_id for node in state.canvas.graph.nodes}
+            if node_id not in current_ids:
+                continue
             status_by_event = {
                 "node_started": "running",
                 "node_finished": "done",
@@ -735,12 +742,24 @@ def _poll_run(state: AppState) -> None:
                     "message": str(payload.get("message", "Node failed.")),
                 }
         elif kind == "complete":
-            state.node_outputs.update(payload["node_outputs"])
+            current_ids = {node.file_id for node in state.canvas.graph.nodes}
+            node_outputs = {
+                node_id: output
+                for node_id, output in payload["node_outputs"].items()
+                if node_id in current_ids
+            }
+            failures = [
+                failure
+                for failure in payload["failures"]
+                if failure.get("node_id") is None
+                or failure.get("node_id") in current_ids
+            ]
+            state.node_outputs.update(node_outputs)
             state.canvas.node_outputs = state.node_outputs
             state.source_documents.update(payload.get("source_documents", {}))
-            state.run_failures.extend(payload["failures"])
+            state.run_failures.extend(failures)
             state.run_warnings.extend(payload.get("warnings", []))
-            for failure in payload["failures"]:
+            for failure in failures:
                 failed_node_id = failure.get("node_id")
                 if failed_node_id is not None:
                     state.node_errors[failed_node_id] = {
@@ -754,10 +773,10 @@ def _poll_run(state: AppState) -> None:
                 state.run_message = _append_skipped_count(
                     "Run cancelled.", state.run_skipped_count
                 )
-            elif payload["failures"]:
+            elif failures:
                 state.run_message = _append_skipped_count(
-                    payload["failures"][0].get(
-                        "message", payload["failures"][0].get("error", "Run failed.")
+                    failures[0].get(
+                        "message", failures[0].get("error", "Run failed.")
                     ),
                     state.run_skipped_count,
                 )
@@ -994,6 +1013,8 @@ def _apply_pick_draft(state: AppState, node_file_id: str) -> bool:
         state.pick_drafts.pop(node_file_id, None)
         state.pick_draft_errors.pop(node_file_id, None)
         return True
+    if (state.run_active or state.worker_alive) and node_file_id in state.run_node_ids:
+        return True
     if node_file_id not in state.pick_drafts:
         return True
     try:
@@ -1014,6 +1035,9 @@ def _apply_pick_draft(state: AppState, node_file_id: str) -> bool:
 def _commit_pick_draft_on_selection_change(state: AppState, node: adapter.Node | None) -> None:
     active_node_id = state.active_pick_node_id
     if active_node_id is None or (node is not None and node.file_id == active_node_id):
+        return
+    if (state.run_active or state.worker_alive) and active_node_id in state.run_node_ids:
+        state.active_pick_node_id = None
         return
     _apply_pick_draft(state, active_node_id)
     state.active_pick_node_id = None
@@ -1085,7 +1109,6 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
         imgui.text(node.type_name.replace("_", " ").title())
         params_edited = False
         name_edited = False
-        imgui.begin_disabled(state.run_active or state.worker_alive)
 
         def text_field(label: str, value: str) -> tuple[bool, str]:
             imgui.text(label)
@@ -1094,14 +1117,22 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
 
         name_changed, node.name = text_field("Name", node.name)
         name_edited |= name_changed
+        node_locked = (
+            (state.run_active or state.worker_alive)
+            and node.file_id in state.run_node_ids
+        )
+        if node_locked:
+            imgui.text_colored(theme.COLORS["warning"], "Locked while running")
+        imgui.begin_disabled(node_locked)
         params = node.params
         if node.type_name == "pdf_source":
             changed, params["path"] = text_field("PDF path", params.get("path", ""))
             params_edited |= changed
-            if imgui.button("Choose PDF..."):
+            if imgui.button("Choose PDF...") and not node_locked:
                 state.pdf_dialog = win_dialogs.open_file("Choose PDF", filters=["PDF files", "*.pdf"])
             changed, sha256 = text_field("SHA-256", params.get("sha256") or "")
-            params["sha256"] = sha256 or None
+            if changed:
+                params["sha256"] = sha256 or None
             params_edited |= changed
         elif node.type_name == "library_source":
             changed, params["entry_id"] = text_field("Entry ID", params.get("entry_id", ""))
@@ -1115,7 +1146,11 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
             if order is None:
                 imgui.text("Order: original")
                 incoming_count = incoming_image_count(state, node)
-                if incoming_count > 0 and imgui.button("Customize order"):
+                if (
+                    incoming_count > 0
+                    and imgui.button("Customize order")
+                    and not node_locked
+                ):
                     params["order"] = list(range(1, incoming_count + 1))
                     params_edited = True
                 elif incoming_count == 0:
@@ -1125,23 +1160,27 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
                 mismatch = adapter.validate_group_order(order, incoming_count if incoming_count > 0 else None)
                 if mismatch:
                     imgui.text_colored(theme.COLORS["warning"], mismatch)
-                    if imgui.button("Reset order"):
+                    if imgui.button("Reset order") and not node_locked:
                         params.pop("order", None)
                         params_edited = True
                 imgui.text("Order")
                 for index, item in enumerate(order):
                     imgui.push_id(f"order-{index}")
-                    if index > 0 and imgui.small_button("Up"):
+                    if index > 0 and imgui.small_button("Up") and not node_locked:
                         order[index - 1], order[index] = order[index], order[index - 1]
                         params_edited = True
                     imgui.same_line()
-                    if index + 1 < len(order) and imgui.small_button("Down"):
+                    if (
+                        index + 1 < len(order)
+                        and imgui.small_button("Down")
+                        and not node_locked
+                    ):
                         order[index], order[index + 1] = order[index + 1], order[index]
                         params_edited = True
                     imgui.same_line()
                     imgui.text(str(item))
                     imgui.pop_id()
-                if imgui.button("Use original order"):
+                if imgui.button("Use original order") and not node_locked:
                     params.pop("order", None)
                     params_edited = True
         elif node.type_name == "merge":
@@ -1160,12 +1199,16 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
                 source_node = state.canvas.graph.find_node(source_port.node_id) if source_port else None
                 label = source_node.name or source_node.type_name if source_node else "Unknown"
                 imgui.push_id(f"merge-link-{link.id}")
-                if index > 0 and imgui.small_button("Up"):
+                if index > 0 and imgui.small_button("Up") and not node_locked:
                     before = copy.deepcopy(state.canvas.graph)
                     state.canvas.graph.move_link(link.id, -1)
                     state.canvas.semantic_change({node.file_id}, before=before)
                 imgui.same_line()
-                if index + 1 < len(incoming_links) and imgui.small_button("Down"):
+                if (
+                    index + 1 < len(incoming_links)
+                    and imgui.small_button("Down")
+                    and not node_locked
+                ):
                     before = copy.deepcopy(state.canvas.graph)
                     state.canvas.graph.move_link(link.id, 1)
                     state.canvas.semantic_change({node.file_id}, before=before)
@@ -1210,7 +1253,11 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
         else:
             imgui.text_colored(theme.COLORS["muted"], "Run the graph to generate output.")
         imgui.begin_disabled(state.run_active or state.worker_alive)
-        if imgui.button("Run to here"):
+        if (
+            imgui.button("Run to here")
+            and not state.run_active
+            and not state.worker_alive
+        ):
             _start_run(state, node.id)
         imgui.end_disabled()
     else:
@@ -1223,6 +1270,10 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
 def status_text(state: AppState) -> str:
     if state.error_message:
         return state.error_message
+    if state.run_active or state.worker_alive:
+        if state.cancel_event is not None and state.cancel_event.is_set():
+            return "Cancelling... finishing the current node"
+        return "Running..."
     if state.thumbnail_error:
         return state.thumbnail_error
     if state.run_refusal_message:
@@ -1254,6 +1305,20 @@ def _draw_shortcuts(state: AppState) -> None:
     if state.run_active or state.worker_alive:
         if imgui.shortcut(imgui.Key.f5, imgui.InputFlags_.route_global):
             _request_cancel(state)
+            return
+        if imgui.is_any_item_active():
+            return
+        if imgui.shortcut(
+            imgui.Key.mod_shift | imgui.Key.a,
+            imgui.InputFlags_.route_global,
+        ):
+            state.canvas.open_add_menu()
+            state.canvas.add_menu_position = imgui.get_mouse_pos()
+        if imgui.shortcut(
+            imgui.Key.mod_shift | imgui.Key.d,
+            imgui.InputFlags_.route_global,
+        ):
+            _duplicate_selected(state)
         return
     if state.thumbnail_active and imgui.shortcut(
         imgui.Key.f5,
@@ -1308,9 +1373,13 @@ def _draw_ui(state: AppState) -> None:
     _draw_inspector(state, inspector_width, body_height)
     imgui.same_line(0.0, 0.0)
     canvas_width = max(100.0, body_width - inspector_width)
-    state.canvas.edits_disabled = state.run_active or state.worker_alive
+    state.canvas.job_active = state.run_active or state.worker_alive
+    state.canvas.locked_node_ids = (
+        set(state.run_node_ids) if state.canvas.job_active else set()
+    )
     canvas.draw_canvas(state.canvas, ImVec2(canvas_width, body_height))
-    state.canvas.edits_disabled = False
+    state.canvas.job_active = False
+    state.canvas.locked_node_ids.clear()
     _draw_status(state)
     _draw_unsaved_prompt(state)
     _draw_file_error(state)
