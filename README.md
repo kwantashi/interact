@@ -27,7 +27,8 @@ The desktop app can open and save `.interact` graphs, edit nodes, use **Run** to
 execute complete eligible nodes, and use **Run to here** to execute a selected
 node and its upstream dependencies. **Cancel** stops an active run or
 thumbnail rendering. Previews include extracted text and image thumbnails.
-Export is currently available through the CLI only.
+**Export...** writes complete Viewer and Gallery results into a new export
+subfolder, with text saved as `.txt` or `.md`.
 
 ## Validate and run a recipe
 

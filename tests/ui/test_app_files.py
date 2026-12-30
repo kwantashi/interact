@@ -848,6 +848,7 @@ def test_file_dialog_ignores_new_open_and_save_as_toolbar_requests(monkeypatch):
         "same_line",
         "text",
         "begin_disabled",
+        "begin_popup",
         "end_disabled",
         "end_child",
         "pop_style_color",
@@ -855,6 +856,7 @@ def test_file_dialog_ignores_new_open_and_save_as_toolbar_requests(monkeypatch):
         monkeypatch.setattr(app.imgui, name, lambda *_args: None)
     monkeypatch.setattr(app.imgui, "calc_text_size", lambda *_args: app.ImVec2(10.0, 10.0))
     monkeypatch.setattr(app.imgui, "get_window_width", lambda: 1200.0)
+    monkeypatch.setattr(app.imgui, "begin_popup", lambda *_args: False)
     monkeypatch.setattr(
         app.imgui,
         "button",
@@ -1423,6 +1425,7 @@ def test_toolbar_cancel_cancels_thumbnail_rendering(monkeypatch):
         "text_colored",
         "same_line",
         "text",
+        "begin_popup",
         "end_disabled",
         "end_child",
         "pop_style_color",
@@ -1506,6 +1509,7 @@ def test_toolbar_shows_disabled_cancelling_button_after_cancel(monkeypatch):
         "text_colored",
         "same_line",
         "text",
+        "begin_popup",
         "end_disabled",
         "end_child",
         "pop_style_color",
@@ -2411,3 +2415,201 @@ def test_undo_redo_node_add_removes_and_restores_node_without_result():
     state.redo()
     assert state.canvas.graph.find_node(node.id) is not None
     assert node.file_id not in state.node_outputs
+
+
+def test_export_reuses_fresh_target_and_runs_only_stale_target_chain(
+    tmp_path, monkeypatch
+):
+    state, nodes = state_with_two_chains()
+    source_a, extract_a, viewer, source_b, extract_b, gallery = nodes
+    skipped_viewer = state.canvas.graph.add_node("viewer", (4.0, 0.0))
+    state.current_path = tmp_path / "recipe.interact"
+    state.node_outputs = {
+        source_a.file_id: {
+            "document": {"sha256": "a" * 64, "data": b"a"}
+        },
+        extract_a.file_id: {"text": "cached viewer text"},
+        viewer.file_id: {},
+        source_b.file_id: {
+            "document": {"sha256": "b" * 64, "data": b"b"}
+        },
+        extract_b.file_id: {"images": []},
+        gallery.file_id: {},
+    }
+    state.canvas.node_outputs = state.node_outputs
+    state.source_documents = {
+        "a" * 64: state.node_outputs[source_a.file_id]["document"],
+        "b" * 64: state.node_outputs[source_b.file_id]["document"],
+    }
+    state.canvas.node_states = {
+        node.file_id: "done" for node in nodes
+    }
+    state.canvas.stale_node_ids.add(gallery.file_id)
+    destination = tmp_path / "chosen"
+    destination.mkdir()
+    (destination / "recipe-export").mkdir()
+    (destination / "recipe-export" / "keep.txt").write_text("keep")
+    state.export_extension = ".txt"
+    observed = {}
+
+    def fake_engine_run(graph, **_kwargs):
+        observed["node_ids"] = {node.file_id for node in graph.nodes}
+        return {
+            "node_outputs": {
+                source_b.file_id: {"document": state.node_outputs[source_b.file_id]["document"]},
+                extract_b.file_id: {"images": []},
+                gallery.file_id: {},
+            },
+            "source_documents": {
+                "b" * 64: state.node_outputs[source_b.file_id]["document"]
+            },
+            "viewer_items": [],
+            "galleries": [{"node_id": gallery.file_id, "images": []}],
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        }
+
+    monkeypatch.setattr(app.adapter, "run_graph", fake_engine_run)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_export(state, destination)
+    finish_run(state)
+
+    assert observed["node_ids"] == {
+        source_b.file_id,
+        extract_b.file_id,
+        gallery.file_id,
+    }
+    assert skipped_viewer.file_id not in observed["node_ids"]
+    output_folder = destination / "recipe-export-2"
+    assert (output_folder / "viewer-001.txt").read_text(encoding="utf-8") == (
+        "cached viewer text\n"
+    )
+    assert (destination / "recipe-export" / "keep.txt").read_text() == "keep"
+    assert "Skipped 1 unfinished Viewer or Gallery target." in state.run_message
+    assert "No unfinished" not in state.run_message
+
+
+def test_export_failure_writes_nothing_and_is_reported(tmp_path, monkeypatch):
+    state = state_with_saved_example()
+    destination = tmp_path / "chosen"
+    destination.mkdir()
+    monkeypatch.setattr(
+        app.adapter,
+        "run_graph",
+        lambda *_args, **_kwargs: {
+            "node_outputs": {},
+            "source_documents": {},
+            "viewer_items": [],
+            "galleries": [],
+            "failures": [
+                {"node_id": "source", "message": "source failed"}
+            ],
+            "warnings": [],
+            "cancelled": False,
+        },
+    )
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_export(state, destination)
+    finish_run(state)
+
+    assert list(destination.iterdir()) == []
+    assert state.export_error_message == "node 'source': source failed"
+    assert app.status_text(state) == "node 'source': source failed"
+
+
+def test_cancelled_export_removes_new_export_folder(tmp_path, monkeypatch):
+    state = state_with_saved_example()
+    destination = tmp_path / "chosen"
+    destination.mkdir()
+    viewer = next(
+        node for node in state.canvas.graph.nodes if node.type_name == "viewer"
+    )
+
+    def cancel_during_export(_result, _directory, *, cancel, **_kwargs):
+        cancel.set()
+        raise app.ExportCancelled()
+
+    monkeypatch.setattr(
+        app.adapter,
+        "run_graph",
+        lambda *_args, **_kwargs: {
+            "node_outputs": {},
+            "source_documents": {},
+            "viewer_items": [{"node_id": viewer.file_id, "text": "text"}],
+            "galleries": [],
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        },
+    )
+    monkeypatch.setattr(app, "export_result", cancel_during_export)
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_export(state, destination)
+    finish_run(state)
+
+    assert list(destination.iterdir()) == []
+    assert state.run_message == "Export cancelled."
+
+
+def test_ui_export_file_names_match_engine_export_for_same_graph(
+    tmp_path, monkeypatch
+):
+    from interact.engine import run_graph
+    from reportlab.pdfgen import canvas as pdf_canvas
+
+    def create_export_pdf(path, text):
+        document = pdf_canvas.Canvas(str(path), pagesize=(300, 400))
+        document.drawString(40, 350, text)
+        document.showPage()
+        document.save()
+        return path
+
+    source_a_path = create_export_pdf(tmp_path / "alpha.pdf", "Alpha export")
+    source_b_path = create_export_pdf(tmp_path / "beta.pdf", "Beta export")
+    graph = adapter.Graph.empty()
+    source_b = graph.add_node(
+        "pdf_source",
+        (0.0, 0.0),
+        params={"path": str(source_b_path), "sha256": None},
+    )
+    extract_b = graph.add_node("extract_text", (1.0, 0.0))
+    viewer_b = graph.add_node("viewer", (2.0, 0.0))
+    source_a = graph.add_node(
+        "pdf_source",
+        (0.0, 1.0),
+        params={"path": str(source_a_path), "sha256": None},
+    )
+    extract_a = graph.add_node("extract_text", (1.0, 1.0))
+    viewer_a = graph.add_node("viewer", (2.0, 1.0))
+    graph.connect(source_b.outputs[0], extract_b.inputs[0])
+    graph.connect(extract_b.outputs[0], viewer_b.inputs[0])
+    graph.connect(source_a.outputs[0], extract_a.inputs[0])
+    graph.connect(extract_a.outputs[0], viewer_a.inputs[0])
+    recipe_path = tmp_path / "recipe.interact"
+    state = app.AppState()
+    state.canvas.graph = graph
+    state.current_path = recipe_path
+    ui_parent = tmp_path / "ui"
+    ui_parent.mkdir()
+    monkeypatch.setattr(app.cache, "enforce_limit", lambda: None)
+
+    app._start_export(state, ui_parent)
+    finish_run(state)
+
+    cli_result = run_graph(
+        adapter._engine_graph(graph),
+        recipe_path,
+    )
+    cli_files = app.export_result(cli_result, tmp_path / "cli")
+    ui_folder = ui_parent / "recipe-export"
+    ui_files = sorted(ui_folder.iterdir())
+    assert [path.name for path in ui_files] == [
+        path.name for path in cli_files
+    ]
+    assert [path.read_bytes() for path in ui_files] == [
+        path.read_bytes() for path in cli_files
+    ]

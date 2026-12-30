@@ -20,7 +20,9 @@ from imgui_bundle import (
 )
 
 from interact import cache, thumbnails
-from interact.errors import InvalidGraphError
+from interact.engine import _execution_order
+from interact.errors import ExportCancelled, ExportProblem, InvalidGraphError
+from interact.export import export_result
 from interact.format import graph_from_data
 from interact.validate import validate_graph
 from interact.ui import adapter, canvas, theme, win_dialogs
@@ -45,6 +47,8 @@ class AppState:
     open_dialog: Any = None
     save_dialog: Any = None
     pdf_dialog: Any = None
+    export_dialog: Any = None
+    export_extension: str = ".txt"
     pending_action: str = ""
     show_unsaved_prompt: bool = False
     error_message: str = ""
@@ -59,7 +63,12 @@ class AppState:
     run_warnings: list[str] = field(default_factory=list)
     run_message: str = ""
     run_node_ids: set[str] = field(default_factory=set)
+    job_run_node_ids: set[str] = field(default_factory=set)
+    job_kind: str = ""
     run_skipped_count: int = 0
+    export_skipped_count: int = 0
+    export_error_message: str = ""
+    export_status_message: str = ""
     thumbnail_active: bool = False
     thumbnail_cancel_event: threading.Event | None = None
     thumbnail_batch_id: int | None = None
@@ -88,6 +97,8 @@ class AppState:
         removed_node_ids: set[str] | None = None,
     ) -> None:
         self.run_refusal_message = ""
+        self.export_error_message = ""
+        self.export_status_message = ""
         after = copy.deepcopy(self.canvas.graph)
         entry = GraphHistoryEntry(copy.deepcopy(before), after, affected_node_ids)
         self.undo_stack.append(entry)
@@ -98,6 +109,8 @@ class AppState:
 
     def restore_history(self, graph: adapter.Graph, affected_node_ids: set[str]) -> None:
         self.run_refusal_message = ""
+        self.export_error_message = ""
+        self.export_status_message = ""
         current_ids = {node.file_id for node in self.canvas.graph.nodes}
         target_ids = {node.file_id for node in graph.nodes}
         removed_ids = current_ids - target_ids
@@ -148,8 +161,12 @@ class AppState:
         self.canvas.stale_node_ids.clear()
         self.run_message = ""
         self.run_refusal_message = ""
+        self.export_error_message = ""
+        self.export_status_message = ""
         self.run_node_ids.clear()
+        self.job_run_node_ids.clear()
         self.run_skipped_count = 0
+        self.export_skipped_count = 0
         self.thumbnail_error = ""
         self.thumbnail_inspector_node_id = None
         self.free_image_cache_pending = True
@@ -174,16 +191,39 @@ def _toolbar(state: AppState) -> None:
         imgui.same_line()
         imgui.text_colored(theme.COLORS["warning"], "*")
 
-    labels = (("New", "new"), ("Open", "open"), ("Save", "save"), ("Save As", "save_as"))
+    labels = (
+        ("New", "new"),
+        ("Open", "open"),
+        ("Save", "save"),
+        ("Save As", "save_as"),
+        ("Export...", "export"),
+    )
     button_width = sum(imgui.calc_text_size(label).x + 24.0 for label, _ in labels) + 330.0
     imgui.same_line(max(250.0, imgui.get_window_width() - button_width))
     imgui.begin_disabled(state.run_active or state.worker_alive)
     for index, (label, action) in enumerate(labels):
         if index:
             imgui.same_line()
-        if imgui.button(label):
-            _request_action(state, action)
+        if action == "export":
+            imgui.begin_disabled(state.thumbnail_active)
+        clicked = imgui.button(label)
+        if action == "export":
+            imgui.end_disabled()
+        if clicked:
+            if action == "export":
+                imgui.open_popup("Export format")
+            else:
+                _request_action(state, action)
     imgui.end_disabled()
+    if imgui.begin_popup("Export format"):
+        if imgui.button("Text (.txt)"):
+            _choose_export_format(state, ".txt")
+            imgui.close_current_popup()
+        imgui.same_line()
+        if imgui.button("Markdown (.md)"):
+            _choose_export_format(state, ".md")
+            imgui.close_current_popup()
+        imgui.end_popup()
     imgui.same_line()
     if imgui.button("Fit graph"):
         state.canvas.fit_on_frame = state.canvas.frame
@@ -443,7 +483,9 @@ def _start_run(state: AppState, target_node_id: int | None = None) -> None:
     _cancel_thumbnail_batch(state)
     state.thumbnail_error = ""
     state.run_refusal_message = ""
+    state.export_error_message = ""
     state.run_skipped_count = 0
+    state.export_status_message = ""
     graph = state.canvas.graph
     local_reasons = {
         node.file_id: _node_incomplete_reasons(state, graph, node)
@@ -525,7 +567,10 @@ def _start_run(state: AppState, target_node_id: int | None = None) -> None:
         if failure.get("node_id") not in run_node_ids
     ]
     state.run_node_ids = set(run_node_ids)
+    state.job_run_node_ids = set(run_node_ids)
+    state.job_kind = "run"
     state.run_skipped_count = len(skipped_ids)
+    state.export_error_message = ""
     state.run_message = ""
 
     cancel_event = threading.Event()
@@ -566,6 +611,301 @@ def _start_run(state: AppState, target_node_id: int | None = None) -> None:
                 f"Cache cleanup failed: {error}"
             )
         state.run_events.put(("complete", result))
+
+    state.run_future = _ENGINE_WORKER.submit(worker)
+
+
+def _choose_export_format(state: AppState, extension: str) -> None:
+    if extension not in {".txt", ".md"} or state.run_active or state.worker_alive:
+        return
+    if _file_dialog_open(state):
+        return
+    state.export_extension = extension
+    state.export_error_message = ""
+    state.export_status_message = ""
+    state.export_dialog = win_dialogs.select_folder("Choose export folder")
+
+
+def _ordered_node_ids(graph: adapter.Graph) -> list[str]:
+    engine_graph = graph_from_data(adapter.graph_to_document(graph))
+    return _execution_order(engine_graph)
+
+
+def _cached_target_result(
+    graph: adapter.Graph,
+    node: adapter.Node,
+    node_outputs: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    input_port = node.inputs[0]
+    port_by_id = {
+        port.id: port
+        for item in graph.nodes
+        for port in (*item.inputs, *item.outputs)
+    }
+    node_by_id = {item.id: item for item in graph.nodes}
+    incoming = [
+        link for link in graph.links if link.input_port_id == input_port.id
+    ]
+    values = []
+    for link in incoming:
+        source_port = port_by_id[link.output_port_id]
+        source_node = node_by_id[source_port.node_id]
+        values.append(
+            node_outputs[source_node.file_id][source_port.name]
+        )
+    if node.type_name == "viewer":
+        if len(values) != 1 or not isinstance(values[0], str):
+            raise ValueError(f"Stored Viewer result for '{node.name}' is unavailable.")
+        return {"node_id": node.file_id, "text": values[0]}
+    if len(values) != 1 or not isinstance(values[0], list):
+        raise ValueError(f"Stored Gallery result for '{node.name}' is unavailable.")
+    return {"node_id": node.file_id, "images": values[0]}
+
+
+def _new_export_directory(parent: Path, recipe_name: str) -> Path:
+    base_name = f"{recipe_name}-export"
+    suffix = 1
+    while True:
+        name = base_name if suffix == 1 else f"{base_name}-{suffix}"
+        candidate = parent / name
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            suffix += 1
+            continue
+        return candidate
+
+
+def _start_export(state: AppState, parent: Path) -> None:
+    if state.run_active or state.worker_alive or state.thumbnail_active:
+        return
+    if state.export_extension not in {".txt", ".md"}:
+        state.export_error_message = "Choose .txt or .md for text export."
+        return
+
+    _cancel_thumbnail_batch(state)
+    state.thumbnail_error = ""
+    state.run_refusal_message = ""
+    state.export_error_message = ""
+    state.export_status_message = ""
+    graph = copy.deepcopy(state.canvas.graph)
+    local_reasons = {
+        node.file_id: _node_incomplete_reasons(state, graph, node)
+        for node in graph.nodes
+    }
+    sources_by_node = _linked_sources_by_node(graph)
+    targets = [
+        node
+        for node in graph.nodes
+        if node.type_name in {"viewer", "gallery"}
+    ]
+    eligible: dict[str, set[str]] = {}
+    skipped_count = 0
+    for target in targets:
+        chain = _upstream_node_ids(graph, target.id)
+        if any(local_reasons.get(file_id) for file_id in chain):
+            skipped_count += 1
+        else:
+            eligible[target.file_id] = chain
+
+    if not eligible:
+        if skipped_count:
+            state.run_message = (
+                f"No complete Viewer or Gallery targets; "
+                f"skipped {skipped_count} unfinished Viewer or Gallery target(s)."
+            )
+        else:
+            state.run_message = (
+                "No Viewer or Gallery targets to export. "
+                "No unfinished Viewer or Gallery targets were skipped."
+            )
+        state.export_status_message = state.run_message
+        return
+
+    node_outputs = {
+        node_id: outputs.copy()
+        for node_id, outputs in state.node_outputs.items()
+    }
+    source_documents = state.source_documents.copy()
+    reusable: set[str] = set()
+    for target_id, chain in eligible.items():
+        if all(
+            node_id in node_outputs
+            and state.canvas.node_states.get(node_id) == "done"
+            and node_id not in state.canvas.stale_node_ids
+            for node_id in chain
+        ):
+            reusable.add(target_id)
+
+    execute_node_ids = set().union(
+        *(
+            chain
+            for target_id, chain in eligible.items()
+            if target_id not in reusable
+        )
+    ) if len(reusable) < len(eligible) else set()
+    locked_node_ids = set().union(*eligible.values())
+    graph_snapshot = _graph_subset(graph, execute_node_ids)
+    if execute_node_ids:
+        try:
+            errors = validate_graph(
+                graph_from_data(adapter.graph_to_document(graph_snapshot))
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            errors = [str(error)]
+        if errors:
+            state.export_error_message = "Export refused: " + "\n".join(errors)
+            return
+
+    try:
+        cached_results = {
+            target.file_id: _cached_target_result(graph, target, node_outputs)
+            for target in targets
+            if target.file_id in reusable
+        }
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        state.export_error_message = f"Cannot reuse stored results: {error}"
+        return
+    for file_id in execute_node_ids:
+        state.canvas.node_states.pop(file_id, None)
+        state.node_errors.pop(file_id, None)
+        state.canvas.stale_node_ids.discard(file_id)
+    state.canvas.node_errors = state.node_errors
+    state.run_failures = [
+        failure
+        for failure in state.run_failures
+        if failure.get("node_id") not in execute_node_ids
+    ]
+    state.run_node_ids = locked_node_ids
+    state.job_run_node_ids = execute_node_ids
+    state.job_kind = "export"
+    state.export_skipped_count = skipped_count
+    state.run_skipped_count = 0
+    state.run_message = "Exporting..."
+
+    cancel_event = threading.Event()
+    state.cancel_event = cancel_event
+    state.run_active = True
+    recipe_path = state.current_path or (Path.cwd() / "Untitled.interact")
+    recipe_name = state.current_path.stem if state.current_path else "Untitled"
+    extension = state.export_extension
+
+    def worker() -> None:
+        result: dict[str, Any] = {
+            "node_outputs": {},
+            "source_documents": {},
+            "failures": [],
+            "warnings": [],
+            "cancelled": False,
+        }
+        outcome: dict[str, Any] = {
+            "job_kind": "export",
+            "export_error": "",
+            "export_path": "",
+            "export_count": 0,
+            "export_empty": False,
+        }
+        output_directory: Path | None = None
+        try:
+            if execute_node_ids:
+                result = adapter.run_graph(
+                    graph_snapshot,
+                    recipe_path=recipe_path,
+                    on_event=lambda event: state.run_events.put(("event", event)),
+                    cancel=cancel_event,
+                )
+            if result.get("cancelled"):
+                outcome["cancelled"] = True
+            elif result.get("failures"):
+                outcome["export_error"] = "; ".join(
+                    (
+                        f"node '{failure['node_id']}': "
+                        if failure.get("node_id") is not None
+                        else ""
+                    )
+                    + str(failure.get("message", "Node failed."))
+                    for failure in result["failures"]
+                )
+            else:
+                viewers = {
+                    item["node_id"]: item
+                    for item in result.get("viewer_items", [])
+                }
+                galleries = {
+                    item["node_id"]: item
+                    for item in result.get("galleries", [])
+                }
+                for target_id, item in cached_results.items():
+                    target = next(node for node in targets if node.file_id == target_id)
+                    if target.type_name == "viewer":
+                        viewers[target_id] = item
+                    else:
+                        galleries[target_id] = item
+                order = {
+                    node_id: index
+                    for index, node_id in enumerate(_ordered_node_ids(graph))
+                }
+                export_payload = {
+                    "viewer_items": sorted(
+                        viewers.values(),
+                        key=lambda item: order[item["node_id"]],
+                    ),
+                    "galleries": sorted(
+                        galleries.values(),
+                        key=lambda item: order[item["node_id"]],
+                    ),
+                    "source_documents": {
+                        **source_documents,
+                        **result.get("source_documents", {}),
+                    },
+                }
+                if not export_payload["viewer_items"] and not any(
+                    gallery["images"] for gallery in export_payload["galleries"]
+                ):
+                    outcome["export_empty"] = True
+                else:
+                    output_directory = _new_export_directory(parent, recipe_name)
+                    outputs = export_result(
+                        export_payload,
+                        output_directory,
+                        cache_home=None,
+                        cancel=cancel_event,
+                        text_extension=extension,
+                    )
+                    outcome["export_count"] = len(outputs)
+                    outcome["export_path"] = str(output_directory)
+                    if not outputs:
+                        output_directory.rmdir()
+                        outcome["export_path"] = str(parent)
+                        outcome["export_empty"] = True
+        except ExportCancelled:
+            outcome["cancelled"] = True
+        except Exception as error:
+            outcome["export_error"] = str(error)
+        finally:
+            if output_directory is not None and output_directory.exists():
+                try:
+                    if not any(output_directory.iterdir()):
+                        output_directory.rmdir()
+                except OSError as error:
+                    detail = f"Cannot remove empty export folder: {error}"
+                    outcome["export_error"] = (
+                        f"{outcome['export_error']}; {detail}"
+                        if outcome["export_error"]
+                        else detail
+                    )
+            try:
+                cache.enforce_limit()
+            except Exception as error:
+                result.setdefault("warnings", []).append(
+                    f"Cache cleanup failed: {error}"
+                )
+            export_cancelled = bool(outcome.get("cancelled"))
+            result.update(outcome)
+            result["cancelled"] = export_cancelled or bool(
+                result.get("cancelled")
+            )
+            state.run_events.put(("complete", result))
 
     state.run_future = _ENGINE_WORKER.submit(worker)
 
@@ -654,6 +994,7 @@ def _request_thumbnail_rendering(state: AppState) -> None:
         or state.thumbnail_active
         or state.pending_action in {"new", "open", "close"}
         or state.open_dialog is not None
+        or state.export_dialog is not None
     ):
         return
     state.thumbnail_inspector_node_id = state.selected_node_id
@@ -742,6 +1083,7 @@ def _poll_run(state: AppState) -> None:
                     "message": str(payload.get("message", "Node failed.")),
                 }
         elif kind == "complete":
+            completed_job = state.job_kind or payload.get("job_kind", "run")
             current_ids = {node.file_id for node in state.canvas.graph.nodes}
             node_outputs = {
                 node_id: output
@@ -769,7 +1111,35 @@ def _poll_run(state: AppState) -> None:
             state.canvas.node_errors = state.node_errors
             state.run_active = False
             state.cancel_event = None
-            if payload["cancelled"]:
+            if completed_job == "export":
+                state.export_error_message = str(payload.get("export_error", ""))
+                if payload.get("cancelled"):
+                    state.run_message = "Export cancelled."
+                elif state.export_error_message:
+                    state.run_message = state.export_error_message
+                elif payload.get("export_empty"):
+                    state.run_message = "No files to export."
+                else:
+                    state.run_message = (
+                        f"Exported {payload.get('export_count', 0)} files to "
+                        f"{payload.get('export_path', '')}"
+                    )
+                if state.export_skipped_count:
+                    noun = (
+                        "target"
+                        if state.export_skipped_count == 1
+                        else "targets"
+                    )
+                    state.run_message += (
+                        f". Skipped {state.export_skipped_count} unfinished "
+                        f"Viewer or Gallery {noun}."
+                    )
+                elif not payload.get("cancelled") and not state.export_error_message:
+                    state.run_message += (
+                        ". No unfinished Viewer or Gallery targets were skipped."
+                    )
+                state.export_status_message = state.run_message
+            elif payload["cancelled"]:
                 state.run_message = _append_skipped_count(
                     "Run cancelled.", state.run_skipped_count
                 )
@@ -786,7 +1156,9 @@ def _poll_run(state: AppState) -> None:
                     state.run_skipped_count,
                 )
             state.run_node_ids.clear()
+            state.job_run_node_ids.clear()
             state.run_skipped_count = 0
+            state.job_kind = ""
             state.run_future = None
             _request_thumbnail_rendering(state)
         elif kind == "thumbnail":
@@ -814,6 +1186,9 @@ def _poll_run(state: AppState) -> None:
                     state.run_message = "Thumbnail rendering cancelled."
     if state.run_future is not None and state.run_future.done():
         state.run_future = None
+        if not state.run_active and not state.job_kind:
+            state.run_node_ids.clear()
+            state.job_run_node_ids.clear()
     if state.thumbnail_future is not None and state.thumbnail_future.done():
         state.thumbnail_future = None
 
@@ -866,7 +1241,12 @@ def _request_action(state: AppState, action: str) -> None:
 def _file_dialog_open(state: AppState) -> bool:
     return any(
         dialog is not None
-        for dialog in (state.open_dialog, state.save_dialog, state.pdf_dialog)
+        for dialog in (
+            state.open_dialog,
+            state.save_dialog,
+            state.pdf_dialog,
+            state.export_dialog,
+        )
     )
 
 
@@ -925,9 +1305,14 @@ def _poll_dialogs(state: AppState) -> None:
                 node.params["path"] = paths[0]
                 state.canvas.semantic_change({node.file_id}, before=before)
 
+    def consume_export(folder: Any) -> None:
+        if folder:
+            _start_export(state, Path(folder))
+
     _poll_file_dialog(state, "open_dialog", consume_open)
     _poll_file_dialog(state, "save_dialog", consume_save)
     _poll_file_dialog(state, "pdf_dialog", consume_pdf)
+    _poll_file_dialog(state, "export_dialog", consume_export)
 
 
 def _draw_unsaved_prompt(state: AppState) -> None:
@@ -1122,7 +1507,8 @@ def _draw_inspector(state: AppState, width: float, height: float) -> None:
             and node.file_id in state.run_node_ids
         )
         if node_locked:
-            imgui.text_colored(theme.COLORS["warning"], "Locked while running")
+            label = "Locked while exporting" if state.job_kind == "export" else "Locked while running"
+            imgui.text_colored(theme.COLORS["warning"], label)
         imgui.begin_disabled(node_locked)
         params = node.params
         if node.type_name == "pdf_source":
@@ -1273,7 +1659,13 @@ def status_text(state: AppState) -> str:
     if state.run_active or state.worker_alive:
         if state.cancel_event is not None and state.cancel_event.is_set():
             return "Cancelling... finishing the current node"
+        if state.job_kind == "export":
+            return "Exporting..."
         return "Running..."
+    if state.export_error_message:
+        return state.export_error_message
+    if state.export_status_message:
+        return state.export_status_message
     if state.thumbnail_error:
         return state.thumbnail_error
     if state.run_refusal_message:

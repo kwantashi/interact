@@ -348,6 +348,29 @@ def test_export_writes_text_and_transparent_images_deterministically(tmp_path):
     assert pdf_path.exists()
 
 
+def test_export_result_supports_markdown_extension_without_changing_text(tmp_path):
+    result = {
+        "viewer_items": [
+            {"node_id": "first", "text": "first result"},
+            {"node_id": "second", "text": "second result\n"},
+        ],
+        "galleries": [],
+        "source_documents": {},
+    }
+
+    outputs = export_result(
+        result,
+        tmp_path / "markdown",
+        text_extension=".md",
+    )
+
+    assert [path.name for path in outputs] == ["viewer-001.md", "viewer-002.md"]
+    assert [path.read_text(encoding="utf-8") for path in outputs] == [
+        "first result\n",
+        "second result\n",
+    ]
+
+
 def test_parallel_export_is_byte_identical_with_one_and_four_workers(
     tmp_path,
     monkeypatch,
