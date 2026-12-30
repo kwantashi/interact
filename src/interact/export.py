@@ -15,10 +15,13 @@ from .pdf_images import container_matrix, page_images, transform_bounds
 
 def _planned_outputs(
     result: dict[str, Any],
+    text_extension: str = ".txt",
 ) -> list[tuple[str, str, Any]]:
     outputs: list[tuple[str, str, Any]] = []
     for index, item in enumerate(result["viewer_items"], start=1):
-        outputs.append((f"viewer-{index:03}.txt", "text", item["text"]))
+        outputs.append(
+            (f"viewer-{index:03}{text_extension}", "text", item["text"])
+        )
 
     image_number = 0
     for gallery in result["galleries"]:
@@ -274,8 +277,11 @@ def export_result(
     out_dir: str | Path,
     cache_home: str | Path | None = None,
     cancel: Event | None = None,
+    text_extension: str = ".txt",
 ) -> list[Path]:
     """Stage and commit outputs, or cancel before committing any files."""
+    if text_extension not in {".txt", ".md"}:
+        raise ValueError("Text export extension must be '.txt' or '.md'.")
     directory = Path(out_dir).expanduser()
     try:
         if directory.exists() and not directory.is_dir():
@@ -286,7 +292,7 @@ def export_result(
     except OSError as error:
         raise ExportProblem(f"Cannot create export directory '{directory}': {error}") from error
 
-    planned = _planned_outputs(result)
+    planned = _planned_outputs(result, text_extension)
     targets = [directory / name for name, _, _ in planned]
     collisions = [path for path in targets if path.exists() or path.is_symlink()]
     if collisions:

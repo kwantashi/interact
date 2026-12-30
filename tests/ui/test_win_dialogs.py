@@ -99,6 +99,98 @@ def test_native_dialog_worker_error_is_raised_by_result(monkeypatch):
     assert dialog.ready()
 
 
+def test_native_folder_dialog_runs_on_com_thread_with_gui_owner(monkeypatch):
+    gui_thread = threading.get_ident()
+    owner_calls = []
+    worker_calls = []
+    monkeypatch.setattr(win_dialogs, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        win_dialogs,
+        "_get_active_window",
+        lambda: owner_calls.append(threading.get_ident()) or 4321,
+    )
+    monkeypatch.setattr(win_dialogs, "_initialize_com", lambda: None)
+    monkeypatch.setattr(win_dialogs, "_uninitialize_com", lambda: None)
+    monkeypatch.setattr(
+        win_dialogs,
+        "_show_folder_dialog",
+        lambda title, owner: worker_calls.append(
+            (threading.get_ident(), title, owner)
+        )
+        or "C:\\selected\\folder",
+    )
+
+    dialog = win_dialogs.select_folder("Choose export folder")
+
+    assert dialog.result() == "C:\\selected\\folder"
+    assert owner_calls == [gui_thread]
+    assert worker_calls[0][0] != gui_thread
+    assert worker_calls[0][1:] == ("Choose export folder", 4321)
+
+
+def test_native_folder_dialog_uses_i_file_open_dialog_folder_options(monkeypatch):
+    observed = {"options": None, "title": None, "owner": None}
+
+    class FakeFunction:
+        argtypes = None
+        restype = None
+
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    def create_instance(clsid, _outer, context, iid, output):
+        observed["class_id"] = clsid._obj
+        observed["interface_id"] = iid._obj
+        observed["context"] = context
+        output._obj.value = 1234
+        return 0
+
+    class FakeOle32:
+        CoCreateInstance = FakeFunction(create_instance)
+        CoTaskMemFree = FakeFunction(lambda _pointer: None)
+
+    def com_method(_interface, index, _result_type, _argument_types):
+        if index == 10:
+            return lambda _this, options: setattr(options._obj, "value", 0) or 0
+        if index == 9:
+            return lambda _this, options: observed.update(options=options) or 0
+        if index == 17:
+            return lambda _this, title: observed.update(title=title) or 0
+        if index == 3:
+            return lambda _this, owner: observed.update(owner=owner) or 0
+        if index == 20:
+            return lambda _this, item: setattr(item._obj, "value", 5678) or 0
+        if index == 5:
+            return lambda _this, _kind, path: setattr(
+                path._obj, "value", "C:\\selected\\folder"
+            ) or 0
+        return lambda *_args: 1
+
+    monkeypatch.setattr(
+        win_dialogs.ctypes,
+        "WinDLL",
+        lambda _name, **_kwargs: FakeOle32(),
+    )
+    monkeypatch.setattr(win_dialogs, "_com_method", com_method)
+
+    result = win_dialogs._show_folder_dialog("Choose export folder", 4321)
+
+    assert result == "C:\\selected\\folder"
+    assert observed["class_id"].data1 == 0xDC1C5A9C
+    assert observed["interface_id"].data1 == 0xD57C7288
+    assert observed["context"] == 1
+    assert observed["options"] == (
+        win_dialogs._FOS_PICKFOLDERS
+        | win_dialogs._FOS_FORCEFILESYSTEM
+        | win_dialogs._FOS_PATHMUSTEXIST
+    )
+    assert observed["title"] == "Choose export folder"
+    assert observed["owner"] == 4321
+
+
 @pytest.mark.parametrize(
     ("operation", "expected_flags", "expected_result"),
     [
@@ -220,7 +312,7 @@ def test_native_dialog_cancel_returns_empty_result(monkeypatch, operation, expec
     )
 
 
-@pytest.mark.parametrize("operation", ["open", "save"])
+@pytest.mark.parametrize("operation", ["open", "save", "folder"])
 def test_portable_dialogs_remain_the_non_windows_fallback(monkeypatch, operation):
     from imgui_bundle import portable_file_dialogs
 
@@ -236,12 +328,23 @@ def test_portable_dialogs_remain_the_non_windows_fallback(monkeypatch, operation
         "save_file",
         lambda *args, **kwargs: calls.append(("save", args, kwargs)) or "save-handle",
     )
+    monkeypatch.setattr(
+        portable_file_dialogs,
+        "select_folder",
+        lambda *args, **kwargs: calls.append(("folder", args, kwargs))
+        or "folder-handle",
+    )
 
     if operation == "open":
         result = win_dialogs.open_file("Open", ["Files", "*.txt"])
         assert result == "open-handle"
         assert calls == [("open", ("Open",), {"filters": ["Files", "*.txt"]})]
     else:
-        result = win_dialogs.save_file("Save", "file.txt", ["Files", "*.txt"])
-        assert result == "save-handle"
-        assert calls == [("save", ("Save", "file.txt", ["Files", "*.txt"]), {})]
+        if operation == "save":
+            result = win_dialogs.save_file("Save", "file.txt", ["Files", "*.txt"])
+            assert result == "save-handle"
+            assert calls == [("save", ("Save", "file.txt", ["Files", "*.txt"]), {})]
+        else:
+            result = win_dialogs.select_folder("Choose")
+            assert result == "folder-handle"
+            assert calls == [("folder", ("Choose",), {})]
